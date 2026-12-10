@@ -12,7 +12,7 @@
 
 ## Released Hugging Face Checkpoints
 
-All 15 checkpoints are published under the MIT license (matching upstream `weightspacelabs/theta-*`) and verified end-to-end with unmodified `WeightSpacePipeline.from_pretrained(...)`:
+Browse all 15 checkpoints in the **[Quantized Theta Hugging Face Collection](https://huggingface.co/collections/dansolombrino/quantized-theta-weight-space-labs-6b1a7919048db0f43fa57699)**. Every checkpoint is published under the MIT license (preserving upstream `Copyright (c) 2026 WeightSpace Labs`) and verified end-to-end with unmodified `WeightSpacePipeline.from_pretrained(...)`:
 
 | Backbone | Official FP32 | `bf16` (2.0×) | `fp8` (Block-128×128) | `int8-w8a8` (SmoothQuant + TorchAO) | `w4a16-autoround` (INT4 g128) | `nvfp4` (E2M1 Block-16) |
 |---|---:|---|---|---|---|---|
