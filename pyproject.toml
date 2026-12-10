@@ -1,0 +1,51 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "theta-kernels"
+version = "0.1.0"
+description = "Production quantization and fused Triton/Tensor-Core inference & refinement kernels for Weight Space Labs Theta models."
+readme = "README.md"
+requires-python = ">=3.11"
+license = {text = "MIT"}
+authors = [
+    {name = "Daniele Solombrino"},
+]
+keywords = ["theta", "weight-space-learning", "quantization", "triton", "fp8", "int8", "nvfp4", "autoround"]
+dependencies = [
+    "torch>=2.5",
+    "triton>=3.0",
+    "wsl-theta>=1.0.1",
+]
+
+[project.optional-dependencies]
+quantize = [
+    "transformers>=5.0",
+    "compressed-tensors>=0.15",
+    "auto-round>=0.10",
+    "torchao>=0.10",
+    "accelerate>=1.0",
+    "safetensors>=0.4",
+    "huggingface-hub>=0.27",
+    "pyyaml>=6.0",
+]
+eval = [
+    "timm>=1.0",
+    "datasets>=3.0",
+    "torchvision>=0.20",
+]
+dev = [
+    "pytest>=8.0",
+]
+all = [
+    "theta-kernels[quantize,eval,dev]",
+]
+
+[project.urls]
+Homepage = "https://github.com/dansolombrino/theta-quant"
+Repository = "https://github.com/dansolombrino/theta-quant"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["theta_kernels*"]

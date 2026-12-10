@@ -1,0 +1,201 @@
+# theta-quant
+
+**Production quantization (`BF16`, `FP8`, SmoothQuant `INT8 W8A8`, AutoRound `W4A16`, `NVFP4`) and fused Triton + Tensor-Core inference & latent-refinement kernels (`theta-kernels`) for [Weight Space Labs' Theta](https://weightspacelabs.ai/theta/) foundation models (`theta-3B`, `theta-1B`, `theta-200M`).**
+
+- **15 drop-in Hugging Face checkpoints** — every checkpoint loads directly with unmodified `wsl-theta`'s `WeightSpacePipeline.from_pretrained(...)` and supports `encode()`, `decode()`, differentiable 10-step latent refinement, and latent optimization.
+- **Up to 7.15× smaller disk footprint** — `theta-3B` shrinks from `13.07 GB` (FP32) to `3.36 GB` (FP8/INT8), `1.98 GB` (NVFP4), or `1.83 GB` (AutoRound INT4 W4A16).
+- **Up to 2.04× faster than BF16 (7.91× faster than FP32)** — `theta-kernels` provides fused Triton `LayerNorm/AdaLN→INT8`, `GELU→INT8`, `QK-RMSNorm`, and `torch._scaled_mm` / `torch._int_mm` forward **and** quantized Tensor-Core `dX = dY_q @ W_q` backward passes for differentiable refinement and latent optimization.
+- **Fixes eager TorchAO INT8 gradient degradation** — stock `TorchAO` INT8 degrades autograd gradient cosine similarity (`0.501` on `theta-1B`, `0.885` on `theta-3B`) and runs 2.5–4× slower than BF16; `theta-kernels` restores gradient cosine to **`0.9982–0.9997`** while running **1.94× faster than BF16 on Ada (RTX 4090)** and **1.35–1.46× faster on Ampere (RTX 3090 Ti)**.
+- **Strict zero-leakage calibration** — calibrated on a SHA-256-verified 128-window corpus spanning 26 open-weight models (ViTs, language transformers, CNNs, small networks; 0 missing LAPE keys) with hard `check_no_eval_leakage(...)` enforcement against Weight Space Labs' held-out evaluation suite.
+
+---
+
+## Released Hugging Face Checkpoints
+
+All 15 checkpoints are published under the MIT license (matching upstream `weightspacelabs/theta-*`) and verified end-to-end with unmodified `WeightSpacePipeline.from_pretrained(...)`:
+
+| Backbone | Official FP32 | `bf16` (2.0×) | `fp8` (Block-128×128) | `int8-w8a8` (SmoothQuant + TorchAO) | `w4a16-autoround` (INT4 g128) | `nvfp4` (E2M1 Block-16) |
+|---|---:|---|---|---|---|---|
+| **`theta-3B`** (3.27B) | 13.07 GB | [`theta-3B-bf16`](https://huggingface.co/dansolombrino/theta-3B-bf16) (6.53 GB) | [`theta-3B-fp8`](https://huggingface.co/dansolombrino/theta-3B-fp8) (3.36 GB, **3.88×**) | [`theta-3B-int8-w8a8`](https://huggingface.co/dansolombrino/theta-3B-int8-w8a8) (3.37 GB, **3.88×**) | [`theta-3B-w4a16-autoround`](https://huggingface.co/dansolombrino/theta-3B-w4a16-autoround) (1.83 GB, **7.15×**) | [`theta-3B-nvfp4`](https://huggingface.co/dansolombrino/theta-3B-nvfp4) (1.98 GB, **6.61×**) |
+| **`theta-1B`** (942M) | 3.77 GB | [`theta-1B-bf16`](https://huggingface.co/dansolombrino/theta-1B-bf16) (1.89 GB) | [`theta-1B-fp8`](https://huggingface.co/dansolombrino/theta-1B-fp8) (0.98 GB, **3.85×**) | [`theta-1B-int8-w8a8`](https://huggingface.co/dansolombrino/theta-1B-int8-w8a8) (0.98 GB, **3.84×**) | [`theta-1B-w4a16-autoround`](https://huggingface.co/dansolombrino/theta-1B-w4a16-autoround) (0.54 GB, **6.98×**) | [`theta-1B-nvfp4`](https://huggingface.co/dansolombrino/theta-1B-nvfp4) (0.58 GB, **6.47×**) |
+| **`theta-200M`** (216M) | 0.86 GB | [`theta-200M-bf16`](https://huggingface.co/dansolombrino/theta-200M-bf16) (0.43 GB) | [`theta-200M-fp8`](https://huggingface.co/dansolombrino/theta-200M-fp8) (0.23 GB, **3.74×**) | [`theta-200M-int8-w8a8`](https://huggingface.co/dansolombrino/theta-200M-int8-w8a8) (0.23 GB, **3.73×**) | [`theta-200M-w4a16-autoround`](https://huggingface.co/dansolombrino/theta-200M-w4a16-autoround) (0.13 GB, **6.47×**) | [`theta-200M-nvfp4`](https://huggingface.co/dansolombrino/theta-200M-nvfp4) (0.14 GB, **6.05×**) |
+
+> **Which checkpoint should I pick?**
+> - **Ada / Hopper / Blackwell GPUs (RTX 4090, L40S, H100, RTX 5090):** `fp8` + `theta-kernels` for peak speed (**~2.0× vs BF16** on encode, decode, 10-step refine, and latent optimization) and 3.88× smaller weights.
+> - **Ampere GPUs (RTX 3090 / 3090 Ti / A100):** `int8-w8a8` + `theta-kernels` for native INT8 Tensor-Core speedups (**1.30–1.46× vs BF16**) and 3.88× smaller weights.
+> - **Minimum storage / download size:** `nvfp4` (6.61× smaller, higher numerical fidelity than INT4, Blackwell FP4-ready) or `w4a16-autoround` (7.15× smaller, fits `theta-3B` weights in 1.83 GB).
+> - **Zero extra dependencies:** `bf16` (2.0× smaller, 4.0× faster than official FP32 with `wsl-theta` alone).
+
+---
+
+## Quickstart
+
+### 1. Drop-In Usage with Unmodified `wsl-theta`
+
+```bash
+pip install wsl-theta transformers>=5.0  # for bf16 / fp8
+# pip install torchao>=0.10              # additionally for int8-w8a8
+# pip install compressed-tensors>=0.15   # additionally for w4a16-autoround / nvfp4
+```
+
+```python
+import copy
+import torch
+from torchvision.models import resnet18, ResNet18_Weights
+from theta import WeightSpacePipeline
+
+pipeline = WeightSpacePipeline.from_pretrained("dansolombrino/theta-3B-fp8").to("cuda")
+pipeline.model.requires_grad_(False)
+
+net = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1).eval()
+encoded = pipeline.encode(net, batch_size=8)
+decoded = pipeline.decode(encoded, batch_size=8)
+
+reconstructed = copy.deepcopy(net)
+reconstructed.load_state_dict(decoded.state_dict)
+```
+
+### 2. One-Line Kernel Acceleration (`theta-kernels`)
+
+```bash
+pip install "theta-kernels @ git+https://github.com/dansolombrino/theta-quant.git"
+```
+
+```python
+from theta import WeightSpacePipeline
+from theta_kernels import accelerate_theta
+
+pipeline = WeightSpacePipeline.from_pretrained("dansolombrino/theta-3B-fp8").to("cuda")
+pipeline = accelerate_theta(pipeline, mode="auto", fuse_ops=True)
+# Now encode(), decode(), 10-step refine(), and latent optimization all use
+# fused Triton epilogues + FP8/INT8 Tensor Cores (both forward and dX backward)!
+```
+
+For Ampere GPUs (SM 8.0 / SM 8.6), load `dansolombrino/theta-3B-int8-w8a8` and call the exact same `accelerate_theta(pipeline, mode="auto", fuse_ops=True)` — it automatically dispatches to `FastInt8W8A8Linear` (`torch._int_mm` forward + quantized INT8 `dX` backward) with fused `LayerNorm/AdaLN→INT8` and `GELU→INT8` Triton kernels.
+
+---
+
+## Why Theta Needs Custom W8A8 + Quantized-Backward Kernels
+
+Unlike autoregressive LLM decoding (`M = 1` token per step, memory-bandwidth bound), Theta operates on full 2,048-token bidirectional weight windows (`M = B × 2048`, arithmetic intensity ≈ 1,120 FLOPs/byte):
+
+- **Theta is 100% compute-bound**, not bandwidth-bound. Weight-only `W4A16` delivers **6.5–7.15× disk compression** while running at BF16 compute throughput (`1.00×` speed).
+- **Real speedups require `W8A8` Tensor Core GEMMs** (`FP8` on SM 8.9+ via `torch._scaled_mm`, `INT8` on SM 8.0+ via `torch._int_mm`) paired with fused Triton epilogues that eliminate extra HBM round-trips for dynamic per-row quantization.
+- **Refinement & latent optimization spend ~67% of their time in `backward()`** (`dX = dY @ W` through the frozen decoder). Using quantized Tensor-Core `dX = dY_q @ W_q` backward cuts 10-step refine and latent-optimization latency in half (`1,209 ms → 594.5 ms` on RTX 4090) while preserving gradient cosine similarity at **`> 0.999`**.
+
+---
+
+## Benchmarks
+
+All latency, throughput, peak VRAM, output cosine (`cos`), and autograd gradient cosine (`gcos`) measurements were collected on dedicated, idle GPUs using CUDA events (`warmup=3`, `iters=10`, `window_size=2048`). Raw JSON outputs are checked into [`benchmarks/`](benchmarks/).
+
+### `theta-3B` — RTX 4090 (Ada Lovelace, SM 8.9, `batch_size=2`)
+
+| Execution Mode | Encode (ms/win) ↓ | Decode (ms/win) ↓ | 10-Step Refine (ms/win) ↓ | Latent Opt (ms/win) ↓ | Speedup vs BF16 (Enc / Ref) ↑ | Peak VRAM (GiB) ↓ | Decode Cos ↑ | Grad Cos ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp32` (official) | 188.95 | 192.19 | 4,146.8 | 411.67 | 0.25× / 0.29× | 14.62 | 1.00000 | 1.00000 |
+| `bf16` | 47.48 | 48.49 | 1,209.1 | 114.39 | 1.00× / 1.00× | 11.67 | 0.99986 | 0.99990 |
+| `bf16+compile` | 43.55 | 45.11 | 1,064.1 | 104.27 | 1.09× / 1.14× | 10.36 | 0.99986 | 0.99990 |
+| **`fp8+kernels(fp8-bwd)`** | **23.90** | **24.91** | **594.5** | **56.07** | **1.99× / 2.03×** | **8.90** | 0.99966 | 0.99920 |
+| `int8-w8a8` (eager TorchAO) | 119.81 | 120.61 | 1,234.6 | 146.66 | 0.40× / 0.98× | 3.83 | 0.99983 | 0.88520 |
+| **`int8-w8a8+kernels(int8-bwd)`** | **24.53** | **24.94** | **621.4** | **64.72** | **1.94× / 1.95×** | **9.04** | **0.99983** | **0.99972** |
+| `w4a16-autoround` | 47.11 | 48.49 | 1,208.2 | 114.23 | 1.01× / 1.00× | 11.67 | 0.99936 | 0.99771 |
+| `nvfp4` | 47.00 | 48.07 | 1,206.3 | 114.01 | 1.01× / 1.00× | 11.67 | 0.99959 | 0.99906 |
+
+### `theta-3B` — RTX 3090 Ti (Ampere, SM 8.6, `batch_size=1`)
+
+| Execution Mode | Encode (ms/win) ↓ | Decode (ms/win) ↓ | 10-Step Refine (ms/win) ↓ | Latent Opt (ms/win) ↓ | Speedup vs BF16 (Enc / Ref) ↑ | Peak VRAM (GiB) ↓ | Decode Cos ↑ | Grad Cos ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| `fp32` (official) | 341.68 | 346.49 | 7,986.2 | 794.47 | 0.19× / 0.20× | 10.39 | 1.00000 | 1.00000 |
+| `bf16` | 65.62 | 68.23 | 1,605.7 | 160.54 | 1.00× / 1.00× | 8.89 | 1.00000 | 0.99984 |
+| `bf16+compile` | 66.47 | 66.07 | 1,419.9 | 141.83 | 0.99× / 1.13× | 8.23 | 1.00000 | 0.99984 |
+| `int8-w8a8` (eager TorchAO) | 211.92 | 214.82 | 2,201.8 | 220.41 | 0.31× / 0.73× | 3.50 | 0.99970 | 0.70902 |
+| **`int8-w8a8+kernels(int8-bwd)`** | **48.69** | **49.88** | **1,235.8** | **123.50** | **1.35× / 1.30×** | **6.85** | **0.99971** | **0.99850** |
+| `w4a16-autoround` | 65.07 | 68.16 | 1,607.9 | 160.69 | 1.01× / 1.00× | 8.89 | 0.99716 | 0.98938 |
+| `nvfp4` | 65.19 | 68.10 | 1,605.3 | 160.48 | 1.01× / 1.00× | 8.89 | 0.99950 | 0.99750 |
+
+### `theta-1B` & `theta-200M` Summary
+
+| Backbone | GPU | Best Accelerated Mode | Encode (ms/win) | 10-Step Refine (ms/win) | Speedup vs BF16 (Enc / Ref) | Speedup vs FP32 (Enc / Ref) | Decode Cos / Grad Cos |
+|---|---|---|---:|---:|---:|---:|---:|
+| **`theta-1B`** | RTX 4090 (`bs=2`) | `fp8+kernels(fp8-bwd)` | **9.14** | **249.0** | **1.60× / 1.66×** | **7.03× / 6.22×** | 0.99979 / 0.99816 |
+| **`theta-1B`** | RTX 4090 (`bs=2`) | `int8-w8a8+kernels(int8-bwd)` | **10.51** | **277.3** | **1.39× / 1.49×** | **6.12× / 5.58×** | 0.99982 / 0.99820 |
+| **`theta-1B`** | RTX 3090 Ti (`bs=2`) | `int8-w8a8+kernels(int8-bwd)` | **19.32** | **596.0** | **1.31× / 1.46×** | **5.94× / 6.41×** | 0.99983 / 0.99821 |
+| **`theta-200M`** | RTX 4090 (`bs=2`) | `fp8+kernels(fp8-bwd)` | **2.81** | **94.6** | **1.33× / 1.09×** | **5.80× / 4.49×** | 0.99976 / 0.99964 |
+| **`theta-200M`** | RTX 3090 Ti (`bs=2`) | `int8-w8a8+kernels(int8-bwd)` | **6.14** | **195.5** | **1.28× / 1.35×** | **4.82× / 5.50×** | 0.99990 / 0.99976 |
+
+---
+
+## Quantization Architecture & Leak-Free Calibration
+
+### Protected Non-Core Precision Scope
+Only the core encoder and decoder Transformer block attention/MLP linears (`c_attn`, `c_proj`, `c_fc`, `mlp.c_proj`) are quantized — accounting for **97.05%** of `theta-3B` (112 linears), **96.13%** of `theta-1B` (128 linears), and **93.12%** of `theta-200M` (64 linears). All conditioning, modulation, positional, and latent-sampling linears are explicitly protected via `modules_to_not_convert` / `ignore`:
+- Encoder & decoder `input_layer`, `output_layer`, `position_embedding.mix`
+- Every decoder DiT `adaln.linear` and `final_adaln.linear`
+- LAPE & description signal projections (`signal_modules.*`)
+- Gaussian latent sampler (`sampler.fc_mean`, `sampler.fc_std`)
+
+### Zero-Leakage Weight-Space Calibration Corpus
+Calibration uses 128 fixed-seed (`seed=42`) weight windows sampled from 26 open-weight models across 4 architecture families (8 ViTs, 6 language transformers, 6 CNNs, 6 small networks; 25% AdaLN-conditioned; 0 missing LAPE keys; full SHA-256 provenance in [`benchmarks/calibration_manifest.json`](benchmarks/calibration_manifest.json)). Every source is checked against `check_no_eval_leakage(...)` to guarantee zero overlap with Weight Space Labs' 7-network evaluation suite (`eval-zoo-*`, `WinKawaks/vit-small-patch16-224`, `torchvision:resnet18/50`, `SmallCNN`).
+
+---
+
+## Reproducing the Pipeline
+
+```bash
+git clone https://github.com/dansolombrino/theta-quant.git
+cd theta-quant
+pip install -e ".[all]"
+
+# 1. Build leak-free 128-window calibration corpus
+python -m calibration.corpus --out artifacts/calibration_windows.pt --manifest artifacts/manifest.json
+
+# 2. Export checkpoints (CPU for bf16/fp8, CUDA GPU for SmoothQuant INT8 / AutoRound W4A16 / NVFP4)
+python run_pipeline.py --stage export-cpu --backbones all --variants bf16,fp8
+python run_pipeline.py --stage export-gpu --backbones all --variants int8-w8a8,w4a16-autoround,nvfp4
+
+# 3. Benchmark kernels on your GPU
+python run_pipeline.py --stage bench --backbones all --gpu-tag rtx4090 --device cuda
+
+# 4. Run Weight Space Labs' official Blog §5.2–§5.4 evaluation suite
+python run_pipeline.py --stage eval-recon --backbones all --variants all --include-fp32 --use-theta-kernels
+python run_pipeline.py --stage eval-lopt --backbones all --variants all --include-fp32 --use-theta-kernels
+
+# 5. Run the test suite (73 unit & integration tests)
+CUDA_VISIBLE_DEVICES="" pytest -q tests/
+```
+
+---
+
+## Repository Structure
+
+```
+theta-quant/
+├── theta_kernels/       # Pip-installable fused Triton + Tensor-Core package (accelerate_theta, FastInt8/Fp8, bench)
+├── calibration/         # Leak-free weight-space calibration corpus builder & verifier
+├── quantize/            # BF16, FineGrainedFP8, SmoothQuant+TorchAO INT8, AutoRound W4A16 & NVFP4 exporters
+├── eval/                # Official Blog §5.2–5.4 7-network recon, 128-d embedding & SmallCNN latent-opt suite
+├── cards/               # HF model card generator & Hub publisher
+├── benchmarks/          # Verified RTX 4090 (SM89) & RTX 3090 Ti (SM86) CUDA-event JSONs & manifests
+├── tests/               # 73 unit & end-to-end integration tests
+├── specs.py             # Shared architecture specs & eval-exclusion contract
+└── run_pipeline.py      # Resumable end-to-end CLI orchestrator
+```
+
+---
+
+## License & Citation
+
+Code and quantized checkpoints are released under the [MIT License](LICENSE), matching upstream Weight Space Labs Theta checkpoints.
+
+If you use these checkpoints or kernels, please cite Weight Space Labs' Theta release:
+
+```bibtex
+@article{wsl2026theta,
+  author = {Knyazev, Boris and Lutz, Urban and Falk, Damian and Jin, David and Asefaw, Aron and Meynent, L{\'e}o and Gr{\"a}vinghoff, Moritz and Ettling, Tobias and Tzevelekakis, Konstantinos and St{\"a}deli, Rico and Borth, Damian},
+  title = {Theta: A Foundation Model of Neural Networks},
+  journal = {Weight Space Labs: Blog},
+  year = {2026},
+  note = {https://weightspacelabs.ai/theta/}
+}
+```

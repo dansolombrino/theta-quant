@@ -1,0 +1,388 @@
+{
+  "format_version": "theta-calibration-v1",
+  "created_at_utc": "2026-12-09T21:37:28.030237+00:00",
+  "seed": 42,
+  "window_size": 2048,
+  "token_size": 256,
+  "signal_dims": {
+    "lape": 512,
+    "description": 512
+  },
+  "total_windows": 128,
+  "conditioned_description_windows": 32,
+  "unconditional_description_windows": 96,
+  "conditioned_description_fraction_target": 0.25,
+  "max_windows_per_model": 16,
+  "family_window_counts": {
+    "language_transformer": 39,
+    "synthetic_small": 9,
+    "vision_cnn": 38,
+    "vision_transformer": 42
+  },
+  "num_sources": 26,
+  "sources": [
+    {
+      "source_id": "google/vit-base-patch16-224",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "google/vit-base-patch16-224",
+      "description": "ViT-Base/16 ImageNet-21k->1k",
+      "num_float_params": 86567656,
+      "total_model_windows": 166,
+      "selected_windows": 6,
+      "state_dict_sha256": "e137db4fbbe73b4a6b47422a448a5b005f6b1dc7e7583f1496c2e1048eabd3d6",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "WinKawaks/vit-tiny-patch16-224",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "WinKawaks/vit-tiny-patch16-224",
+      "description": "ViT-Tiny/16 (strictly distinct from held-out vit-small)",
+      "num_float_params": 5717416,
+      "total_model_windows": 14,
+      "selected_windows": 6,
+      "state_dict_sha256": "6c9ba871672f8234ac69200e744fc11a948c520623242fc602a8c22d8f3a3820",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "facebook/vit-mae-base",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "facebook/vit-mae-base",
+      "description": "MAE self-supervised ViT-Base encoder-decoder",
+      "num_float_params": 111907840,
+      "total_model_windows": 214,
+      "selected_windows": 6,
+      "state_dict_sha256": "0bfa4821e20ce8e8e729a0f1af621b76d96cb336e39bda5df2345d576b5d4572",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "facebook/deit-tiny-patch16-224",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "facebook/deit-tiny-patch16-224",
+      "description": "DeiT-Tiny/16 distilled vision transformer",
+      "num_float_params": 5717416,
+      "total_model_windows": 14,
+      "selected_windows": 5,
+      "state_dict_sha256": "4bc9394514c0af4fc4499da58b6f4c3104f9c493141833ffec59f71e6655f2b3",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "openai/clip-vit-base-patch32",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "openai/clip-vit-base-patch32",
+      "description": "CLIP ViT-B/32 multimodal vision+text transformer",
+      "num_float_params": 151277313,
+      "total_model_windows": 289,
+      "selected_windows": 5,
+      "state_dict_sha256": "89bb8a372ccfec2bcc30d28abb60c3c263e3199a9f1fdabd9f5d4192859a0ba1",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "openai/clip-vit-base-patch16",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "openai/clip-vit-base-patch16",
+      "description": "CLIP ViT-B/16 multimodal vision+text transformer",
+      "num_float_params": 149620737,
+      "total_model_windows": 286,
+      "selected_windows": 5,
+      "state_dict_sha256": "3bd83024e8a7fd98b297c549493bf133fd6b61c1e02c841a947484a7bbdb984a",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "timm/vit_tiny_patch16_224.augreg_in21k_ft_in1k",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "timm/vit_tiny_patch16_224.augreg_in21k_ft_in1k",
+      "description": "timm ViT-Tiny/16 AugReg",
+      "num_float_params": 5717416,
+      "total_model_windows": 14,
+      "selected_windows": 5,
+      "state_dict_sha256": "a744b98b8477c4142868219e73c3e71e3e6e166267ebdf18dce5063b0ce266e6",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "timm/swin_base_patch4_window7_224.ms_in22k_ft_in1k",
+      "family": "vision_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "timm/swin_base_patch4_window7_224.ms_in22k_ft_in1k",
+      "description": "Swin-Base hierarchical shifted-window transformer",
+      "num_float_params": 88046740,
+      "total_model_windows": 171,
+      "selected_windows": 4,
+      "state_dict_sha256": "a13e80c498300a83a84201e444f2e69ebd6ddda44bbaf2471590381a86a8e91e",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "sentence-transformers/all-MiniLM-L6-v2",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "sentence-transformers/all-MiniLM-L6-v2",
+      "description": "MiniLM-L6 6-layer bidirectional sentence encoder",
+      "num_float_params": 22713216,
+      "total_model_windows": 56,
+      "selected_windows": 7,
+      "state_dict_sha256": "6b72957e1a667234e5d24b4b49f1686d5cbd9e2af400cf8ba0be2dcd8abdc79b",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "google-bert/bert-base-uncased",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "google-bert/bert-base-uncased",
+      "description": "BERT-Base 12-layer bidirectional transformer",
+      "num_float_params": 110106428,
+      "total_model_windows": 211,
+      "selected_windows": 7,
+      "state_dict_sha256": "ba3f3fcd0a8104b3d1f68e38fe42e7ff7b8e5bb7f5cc03406f5d015c88da1622",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "facebookai/roberta-base",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "facebookai/roberta-base",
+      "description": "RoBERTa-Base 12-layer bidirectional transformer",
+      "num_float_params": 124697433,
+      "total_model_windows": 238,
+      "selected_windows": 7,
+      "state_dict_sha256": "5003816096deadf5f61806ebf53cd27a1b8c439355d8faf107f9a0119a3896f3",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "google-t5/t5-small",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "google-t5/t5-small",
+      "description": "T5-Small encoder-decoder seq2seq transformer",
+      "num_float_params": 60506880,
+      "total_model_windows": 116,
+      "selected_windows": 6,
+      "state_dict_sha256": "80b96e288b23b6ce33445f233899a0fef058e53ce03eba27855083204b9e3f3e",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "HuggingFaceTB/SmolLM2-135M",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "HuggingFaceTB/SmolLM2-135M",
+      "description": "SmolLM2-135M causal decoder LLM (RMSNorm/GQA/SwiGLU)",
+      "num_float_params": 134515008,
+      "total_model_windows": 326,
+      "selected_windows": 6,
+      "state_dict_sha256": "80d775dc01439fd423b761bea2a3ef602bd07e4412a0843f14152ddf3dbe1280",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "google-t5/t5-base",
+      "family": "language_transformer",
+      "loader": "hf_checkpoint",
+      "spec": "google-t5/t5-base",
+      "description": "T5-Base 12L encoder-decoder seq2seq transformer",
+      "num_float_params": 222903936,
+      "total_model_windows": 426,
+      "selected_windows": 6,
+      "state_dict_sha256": "c37e6df9b91c34573aeb983ef018164e6f2c8c3cfdd3f7aed8c386876acdf1c6",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:resnet34",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "resnet34",
+      "description": "ResNet-34 ImageNet-1k CNN",
+      "num_float_params": 21814696,
+      "total_model_windows": 43,
+      "selected_windows": 7,
+      "state_dict_sha256": "e7def12ba363c101941d5d6af8ae00d08d58255e607fc62e867520bc9dfb0bbf",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:densenet121",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "densenet121",
+      "description": "DenseNet-121 ImageNet-1k CNN",
+      "num_float_params": 8062504,
+      "total_model_windows": 18,
+      "selected_windows": 7,
+      "state_dict_sha256": "9880c46e7539b36c8b29a0b82ed3418e10d9461e23b1e024cac72c987eabcf40",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:efficientnet_b0",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "efficientnet_b0",
+      "description": "EfficientNet-B0 MBConv + SE CNN",
+      "num_float_params": 5330564,
+      "total_model_windows": 21,
+      "selected_windows": 6,
+      "state_dict_sha256": "1dc35a5fce8fbef423ccd814f75e19df62c34fc23bec453ab0b2d9dce83c1e01",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:mobilenet_v2",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "mobilenet_v2",
+      "description": "MobileNetV2 depthwise-separable CNN",
+      "num_float_params": 3538984,
+      "total_model_windows": 14,
+      "selected_windows": 6,
+      "state_dict_sha256": "e6a87e8876f07640f46c8a1752627df09aacbf2362c7fbb0ac3ea305f98cccd7",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:resnext50_32x4d",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "resnext50_32x4d",
+      "description": "ResNeXt-50 32x4d grouped convolution CNN",
+      "num_float_params": 25097128,
+      "total_model_windows": 51,
+      "selected_windows": 6,
+      "state_dict_sha256": "2ef2e7b85bb12a0d9571fb9f76310c5319171686a1f431e13bc6549efbab1bcd",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "torchvision:densenet169",
+      "family": "vision_cnn",
+      "loader": "torchvision",
+      "spec": "densenet169",
+      "description": "DenseNet-169 ImageNet-1k CNN",
+      "num_float_params": 14307880,
+      "total_model_windows": 31,
+      "selected_windows": 6,
+      "state_dict_sha256": "0539c8b73e40913fd3a351adc06de77bb08403b96c501becc8e0b383bbf7a8ff",
+      "lape_fallback_keys": 0
+    },
+    {
+      "source_id": "synthetic:mlp-gelu-ln-s0",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "mlp-gelu-ln-s0",
+      "description": "3-layer MLP with LayerNorm + GELU (Kaiming/Xavier init)",
+      "num_float_params": 223552,
+      "total_model_windows": 1,
+      "selected_windows": 1,
+      "state_dict_sha256": "3071f49554d9acce7aaa976cf2b05f8d2de316b6ab47031d68e8ccd4dea0b943",
+      "lape_fallback_keys": 10
+    },
+    {
+      "source_id": "synthetic:mlp-silu-rmsnorm-s1",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "mlp-silu-rmsnorm-s1",
+      "description": "4-layer wide MLP with RMSNorm + SiLU (Xavier init)",
+      "num_float_params": 535072,
+      "total_model_windows": 2,
+      "selected_windows": 2,
+      "state_dict_sha256": "99f3de670ff4279f8d134cd1b03f516bae96175192c55e3466dc8029d4122257",
+      "lape_fallback_keys": 11
+    },
+    {
+      "source_id": "synthetic:mlp-residual-s2",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "mlp-residual-s2",
+      "description": "Residual MLP stack with LayerNorm + GELU",
+      "num_float_params": 589104,
+      "total_model_windows": 2,
+      "selected_windows": 2,
+      "state_dict_sha256": "c8686ae663d1d05a58fbfd503e6a39168952b4d79491fe592ec4e19f271f2ebb",
+      "lape_fallback_keys": 18
+    },
+    {
+      "source_id": "synthetic:convnet-bn-relu-s3",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "convnet-bn-relu-s3",
+      "description": "4-stage ConvNet with BatchNorm2d + ReLU (Kaiming init)",
+      "num_float_params": 244820,
+      "total_model_windows": 1,
+      "selected_windows": 1,
+      "state_dict_sha256": "5c41b41934b70657342f537da44eeda4e2e4b6e130fcf4d9bb5c59a5bc2f0726",
+      "lape_fallback_keys": 26
+    },
+    {
+      "source_id": "synthetic:convnet-gn-silu-s4",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "convnet-gn-silu-s4",
+      "description": "Depthwise-separable ConvNet with GroupNorm + SiLU",
+      "num_float_params": 28768,
+      "total_model_windows": 1,
+      "selected_windows": 1,
+      "state_dict_sha256": "e0a780e7ed6267efe79989b57b45516b55e76d41131987e1b92d23b4525956bb",
+      "lape_fallback_keys": 18
+    },
+    {
+      "source_id": "synthetic:tiny-transformer-s5",
+      "family": "synthetic_small",
+      "loader": "synthetic",
+      "spec": "tiny-transformer-s5",
+      "description": "Tiny 2-layer Pre-LN Transformer encoder",
+      "num_float_params": 730112,
+      "total_model_windows": 2,
+      "selected_windows": 2,
+      "state_dict_sha256": "74370dd426930578aa2ba42c5d249ea0f7babc350072445d975a6ffdf04bfb98",
+      "lape_fallback_keys": 30
+    }
+  ],
+  "skipped_sources": [],
+  "leakage_check": {
+    "passed": true,
+    "checked_source_count": 26,
+    "eval_exclusion_patterns": [
+      "weightspacelabs/eval-zoo-resnet18-cifar10",
+      "weightspacelabs/eval-zoo-resnet18-cifar100",
+      "weightspacelabs/eval-zoo-vit-cifar10",
+      "weightspacelabs/eval-zoo-gpt2-lm1b",
+      "WinKawaks/vit-small-patch16-224",
+      "torchvision:resnet18",
+      "torchvision:resnet50",
+      "smallcnn-cifar10"
+    ]
+  },
+  "corpus_file": "calibration_windows.pt",
+  "corpus_sha256": "dd57bf1f009b52b1f73e3a6284d9ff8e3de6117ba4ad81e3fc87dd7a49456949",
+  "corpus_size_bytes": 607421438,
+  "tensor_shapes": {
+    "tokens": [
+      128,
+      2048,
+      256
+    ],
+    "mask": [
+      128,
+      2048,
+      256
+    ],
+    "pos": [
+      128,
+      2048,
+      3
+    ],
+    "lape": [
+      128,
+      2048,
+      512
+    ],
+    "description_vectors": [
+      128,
+      512
+    ]
+  },
+  "tensor_dtypes": {
+    "tokens": "torch.float32",
+    "mask": "torch.bool",
+    "pos": "torch.int32",
+    "lape": "torch.float16",
+    "description_vectors": "torch.float32"
+  }
+}
