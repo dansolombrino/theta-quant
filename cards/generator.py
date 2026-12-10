@@ -68,6 +68,19 @@ DEFAULT_BACKBONE_STATS: dict[str, dict[str, Any]] = {
 }
 
 GITHUB_REPO_URL = "https://github.com/dansolombrino/theta-quant"
+GPU_UNLOCK_BENCHMARK_NOTE = (
+    "> **Hardware note ([`gpu-unlock`](https://github.com/Zagitta/gpu-unlock)):** "
+    "RTX 4090, RTX 3090 Ti, RTX 3090, and RTX 3080 Ti latency benchmarks were measured with "
+    "[`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) active at boot, lifting "
+    "NVIDIA's consumer GeForce half-rate cap on FP16/BF16/TF32 FP32-accumulate Tensor Core ops "
+    "(matching workstation/datacenter rates; outputs are bit-identical and INT8/FP8 Tensor Core "
+    "GEMMs are unaffected; the Turing RTX 2080 Ti was tested stock). All accuracy, fidelity, "
+    "and step-count results are unaffected; on stock (locked) GeForce cards, absolute BF16/4-bit "
+    "latencies will be slower, making the reported `W8A8` (`fp8+kernels` / `int8-w8a8+kernels`) "
+    "speedups over BF16 **conservative lower bounds**."
+)
+
+_UNLOCKED_GPU_MARKERS: tuple[str, ...] = ("4090", "3090", "3080 Ti")
 
 VARIANT_METADATA: dict[str, dict[str, Any]] = {
     "bf16": {
@@ -536,6 +549,11 @@ def _render_kernel_bench_table(
                 )
             sections.append("\n".join(lines))
 
+    if sections and any(
+        any(marker in (b.get("gpu_name") or b.get("device_name") or b.get("metadata", {}).get("gpu_name", "")) for marker in _UNLOCKED_GPU_MARKERS)
+        for b in all_benches
+    ):
+        sections.insert(0, GPU_UNLOCK_BENCHMARK_NOTE)
     return "\n\n".join(sections) + ("\n" if sections else "")
 
 

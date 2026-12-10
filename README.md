@@ -91,6 +91,8 @@ Unlike autoregressive LLM decoding (`M = 1` token per step, memory-bandwidth bou
 
 All latency, throughput, peak VRAM, output cosine (`cos`), and autograd gradient cosine (`gcos`) measurements were collected on dedicated, idle GPUs using CUDA events (`warmup=3`, `iters=10`, `window_size=2048`). Raw JSON outputs are checked into [`benchmarks/`](benchmarks/).
 
+> **Hardware note ([`gpu-unlock`](https://github.com/Zagitta/gpu-unlock)):** All Ampere and Ada GeForce benchmarks (**RTX 4090**, **RTX 3090 Ti**, **RTX 3090**, **RTX 3080 Ti**) were measured with the open-source [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) boot module active, lifting NVIDIA's consumer half-rate cap on FP16/BF16/TF32 FP32-accumulate Tensor Core MMA to workstation/datacenter rates (Turing **RTX 2080 Ti** was tested stock). Outputs are bit-identical (zero impact on accuracy, NLL, weight $R^2$, gradient/embedding cosine, latent-opt step counts, or VRAM), and INT8/FP8 Tensor Core GEMMs are unaffected. On stock (locked) GeForce cards, absolute BF16/4-bit latencies will be slower, making the reported `W8A8` (`fp8+kernels` / `int8-w8a8+kernels`) speedups over BF16 **conservative lower bounds**.
+
 ### `theta-3B` — RTX 4090 (Ada Lovelace, SM 8.9, `batch_size=2`)
 
 | Execution Mode | Encode (ms/win) ↓ | Decode (ms/win) ↓ | 10-Step Refine (ms/win) ↓ | Latent Opt (ms/win) ↓ | Speedup vs BF16 (Enc / Ref) ↑ | Peak VRAM (GiB) ↓ | Decode Cos ↑ | Grad Cos ↑ |
