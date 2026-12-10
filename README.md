@@ -96,6 +96,7 @@ All latency, throughput, peak VRAM, output cosine (`cos`), and autograd gradient
 | `fp32` (official) | 188.95 | 192.19 | 4,146.8 | 411.67 | 0.25× / 0.29× | 14.62 | 1.00000 | 1.00000 |
 | `bf16` | 47.48 | 48.49 | 1,209.1 | 114.39 | 1.00× / 1.00× | 11.67 | 0.99986 | 0.99990 |
 | `bf16+compile` | 43.55 | 45.11 | 1,064.1 | 104.27 | 1.09× / 1.14× | 10.36 | 0.99986 | 0.99990 |
+| `fp8` (stock HF `FineGrainedFP8`) | 41.45 | 42.46 | 1,206.2 | 119.17 | 1.15× / 1.00× | 8.74 | 0.99983 | 0.99982 |
 | **`fp8+kernels(fp8-bwd)`** | **23.90** | **24.91** | **594.5** | **56.07** | **1.99× / 2.03×** | **8.90** | 0.99966 | 0.99920 |
 | `int8-w8a8` (eager TorchAO) | 119.81 | 120.61 | 1,234.6 | 146.66 | 0.40× / 0.98× | 3.83 | 0.99983 | 0.88520 |
 | **`int8-w8a8+kernels(int8-bwd)`** | **24.53** | **24.94** | **621.4** | **64.72** | **1.94× / 1.95×** | **9.04** | **0.99983** | **0.99972** |
@@ -175,6 +176,16 @@ Evaluated end-to-end through unmodified `WeightSpacePipeline.from_pretrained(...
 > **Two key findings across all 3 backbones:**
 > 1. **INT8 Refinement Rescue:** Eager `TorchAO` INT8 matches FP32 on forward encode/decode (Step 0) but collapses during 10-step refinement (`-16.5%` to `-41.6%`) due to inaccurate backward gradients through `Int8Tensor`. Applying `accelerate_theta(pipeline)` from `theta-kernels` simultaneously rescues refinement accuracy to within **-0.17% of FP32 on `theta-3B`** (and **-0.53% on `theta-1B`**) while running **1.30–1.95× faster than BF16** (and **5.6–8.3× faster than BF16 on Turing**).
 > 2. **4-bit NVFP4 beats INT4 AutoRound everywhere:** `nvfp4` beats `w4a16-autoround` on every single backbone in Vision Avg (`3B: 60.21% vs 59.80%`, `1B: 53.21% vs 53.00%`, `200M: 42.61% vs 41.30%`), GPT-2 NLL (`6.48 vs 6.50`, `7.03 vs 7.57`, `6.96 vs 7.15`), and 128-d embedding cosine (`0.952 vs 0.931` on `3B`), reaching within **-0.30% of FP32 on `theta-3B` at 6.61× compression**.
+
+### Latent Optimization Speedup (`SmallCNN` CIFAR-10, 3 Seeds, Blog §5.4)
+
+Median training steps to reach **66.0% CIFAR-10 test accuracy** vs Adam on weights (`lr=0.003`, seeds `2001/2002/2003`; raw JSONs in [`benchmarks/latent_opt/`](benchmarks/latent_opt/)):
+
+| Backbone | Official FP32 | `bf16` | `fp8` | `fp8` + `theta-kernels` | `int8-w8a8` (eager) | `int8-w8a8` + `theta-kernels` | `w4a16-autoround` | `nvfp4` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`theta-3B`** (RTX 4090) | 2.19× *(13.3 GiB)* | **2.17×** *(7.1 GiB)* | **2.16×** *(4.2 GiB)* | **2.11×** *(4.2 GiB)* | fails *(10k)* | **1.69×** *(4.4 GiB)* | **2.14×** *(7.1 GiB)* | **2.28×** *(7.1 GiB)* |
+| **`theta-1B`** (RTX 3090) | 1.88× *(4.5 GiB)* | **1.77×** *(2.6 GiB)* | **1.90×** *(2.6 GiB)* | **2.29×** *(2.6 GiB)* | fails *(10k)* | **1.88×** *(1.8 GiB)* | **1.90×** *(2.6 GiB)* | **1.92×** *(2.6 GiB)* |
+| **`theta-200M`** (RTX 3080 Ti) | 2.87× *(1.7 GiB)* | **2.95×** *(1.3 GiB)* | **3.21×** *(1.3 GiB)* | **2.96×** *(1.3 GiB)* | fails *(10k)* | **2.66×** *(1.1 GiB)* | **3.18×** *(1.3 GiB)* | **2.86×** *(1.3 GiB)* |
 
 ---
 
