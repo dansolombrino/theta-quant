@@ -356,8 +356,11 @@ def stage_cards(
             raise FileNotFoundError(f"Cannot build card: missing exported repo at {repo_dir}")
         manifest = json.loads((repo_dir / "quantization_manifest.json").read_text())
 
+        fp32_recon_path = RESULTS_DIR / "recon" / f"{backbone}-fp32.json"
         recon_path = RESULTS_DIR / "recon" / f"{backbone}-{variant}.json"
+        recon_kernels_path = RESULTS_DIR / "recon" / f"{backbone}-{variant}+kernels.json"
         lopt_path = RESULTS_DIR / "latent_opt" / f"{backbone}-{variant}.json"
+        lopt_kernels_path = RESULTS_DIR / "latent_opt" / f"{backbone}-{variant}+kernels.json"
         bench_path = RESULTS_DIR / "bench" / f"{backbone}-{gpu_tag}.json"
         extra_bench_paths = sorted(
             p
@@ -365,8 +368,20 @@ def stage_cards(
             if p.name != bench_path.name
         )
 
-        eval_res = json.loads(recon_path.read_text()) if recon_path.is_file() else None
-        lopt_res = json.loads(lopt_path.read_text()) if lopt_path.is_file() else None
+        fp32_eval_res = json.loads(fp32_recon_path.read_text()) if fp32_recon_path.is_file() else None
+        eager_eval_res = json.loads(recon_path.read_text()) if recon_path.is_file() else None
+        is_kernels_eval = False
+        if variant == "int8-w8a8" and recon_kernels_path.is_file():
+            eval_res = json.loads(recon_kernels_path.read_text())
+            is_kernels_eval = True
+        else:
+            eval_res = eager_eval_res
+
+        if variant == "int8-w8a8" and lopt_kernels_path.is_file():
+            lopt_res = json.loads(lopt_kernels_path.read_text())
+        else:
+            lopt_res = json.loads(lopt_path.read_text()) if lopt_path.is_file() else None
+
         bench_res = json.loads(bench_path.read_text()) if bench_path.is_file() else None
         extra_benches = [json.loads(p.read_text()) for p in extra_bench_paths]
 
@@ -377,6 +392,9 @@ def stage_cards(
             namespace=namespace,
             manifest=manifest,
             eval_results=eval_res,
+            fp32_eval_results=fp32_eval_res,
+            eager_eval_results=eager_eval_res,
+            is_kernels_eval=is_kernels_eval,
             latent_opt_results=lopt_res,
             bench_results=bench_res,
             extra_bench_results=extra_benches or None,

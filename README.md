@@ -124,6 +124,31 @@ All latency, throughput, peak VRAM, output cosine (`cos`), and autograd gradient
 | **`theta-200M`** | RTX 4090 (`bs=2`) | `fp8+kernels(fp8-bwd)` | **2.81** | **94.6** | **1.33× / 1.09×** | **5.80× / 4.49×** | 0.99976 / 0.99964 |
 | **`theta-200M`** | RTX 3090 Ti (`bs=2`) | `int8-w8a8+kernels(int8-bwd)` | **6.14** | **195.5** | **1.28× / 1.35×** | **4.82× / 5.50×** | 0.99990 / 0.99976 |
 
+### 7-Network Reconstruction & 10-Step Refinement Accuracy (Blog §5.2–§5.3)
+
+Evaluated end-to-end through unmodified `WeightSpacePipeline.from_pretrained(...)` across 6 vision networks (ResNet-18 CIFAR-10/100/ImageNet, ResNet-50 ImageNet, ViT-S CIFAR-10/ImageNet) and GPT-2 LM1B (apples-to-apples against our measured FP32 baseline in the same harness; raw JSONs in [`benchmarks/recon/`](benchmarks/recon/)):
+
+| Backbone | Variant | Vision Avg (Step 0 → 10) ↑ | Δ Refined vs FP32 | GPT-2 LM1B NLL (Step 10) ↓ | Mean 128-d Emb Cos ↑ |
+|---|---|---:|---:|---:|---:|
+| **`theta-3B`** | `fp32` (baseline) | 54.94% → 60.51% | — | 6.45 | 1.0000 |
+| **`theta-3B`** | `int8-w8a8` (eager TorchAO) | 55.20% → 18.96% *(bwd collapse)* | -41.55% | 16.77 | 0.9865 |
+| **`theta-3B`** | **`int8-w8a8` + `theta-kernels`** | **55.06% → 60.34%** | **-0.17%** | **6.43** | **0.9865** |
+| **`theta-3B`** | **`w4a16-autoround` (7.15× smaller)** | **54.80% → 59.80%** | **-0.71%** | **6.50** | **0.9314** |
+| **`theta-1B`** | `fp32` (baseline) | 47.63% → 54.94% | — | 6.47 | 1.0000 |
+| **`theta-1B`** | **`bf16`** | **46.96% → 54.93%** | **-0.01%** | 6.64 | **0.9984** |
+| **`theta-1B`** | **`fp8` (3.85× smaller)** | **44.43% → 54.88%** | **-0.06%** | 6.80 | 0.8088 |
+| **`theta-1B`** | `int8-w8a8` (eager TorchAO) | 44.83% → 20.01% *(bwd collapse)* | -34.93% | 10.08 | 0.9679 |
+| **`theta-1B`** | **`int8-w8a8` + `theta-kernels`** | **44.78% → 54.41%** | **-0.53%** | 6.95 | **0.9684** |
+| **`theta-200M`** | `fp32` (baseline) | 37.98% → 43.93% | — | 6.98 | 1.0000 |
+| **`theta-200M`** | **`bf16`** | **36.61% → 43.98%** | **+0.05%** | 7.09 | **0.9973** |
+| **`theta-200M`** | **`fp8` (3.74× smaller)** | **36.45% → 43.61%** | **-0.32%** | **6.92** | 0.8382 |
+| **`theta-200M`** | `int8-w8a8` (eager TorchAO) | 34.78% → 27.48% *(bwd collapse)* | -16.45% | 8.55 | 0.9752 |
+| **`theta-200M`** | **`int8-w8a8` + `theta-kernels`** | **35.13% → 42.46%** | **-1.47%** | 6.99 | **0.9748** |
+| **`theta-200M`** | **`w4a16-autoround` (6.47× smaller)** | **33.22% → 41.30%** | **-2.63%** | 7.15 | 0.7225 |
+
+> **Key finding across all 3 backbones:** Eager `TorchAO` INT8 matches FP32 on forward encode/decode (Step 0) but collapses during 10-step refinement (`-16.5%` to `-41.6%`) due to broken backward gradients through `Int8Tensor`. Applying `accelerate_theta(pipeline)` from `theta-kernels` simultaneously rescues refinement accuracy to within **-0.17% of FP32 on `theta-3B`** (and **-0.53% on `theta-1B`**) while delivering **1.30–1.95× speedup over BF16**.
+> *(Remaining variants — `theta-3B-{bf16,fp8,nvfp4}`, `theta-1B-{w4a16,nvfp4}`, `theta-200M-nvfp4`, and 3-seed `SmallCNN` latent-opt sweeps — are running now and will be added as they complete.)*
+
 ---
 
 ## Quantization Architecture & Leak-Free Calibration

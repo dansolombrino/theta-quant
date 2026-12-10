@@ -224,6 +224,10 @@ def _fmt_num(val: float | int | None, fmt: str = ".1f", suffix: str = "") -> str
 def _render_reconstruction_table(
     backbone: str,
     eval_results: dict[str, Any] | None,
+    *,
+    fp32_eval_results: dict[str, Any] | None = None,
+    eager_eval_results: dict[str, Any] | None = None,
+    is_kernels_eval: bool = False,
 ) -> str:
     """Render the 7-network reconstruction, refinement, and embedding-preservation table."""
     blog_orig = OFFICIAL_BLOG_RESULTS["original"]
@@ -232,28 +236,35 @@ def _render_reconstruction_table(
     blog_ref = blog_bb.get("refined", {})
 
     if eval_results is None:
-        return (
-            "_7-network reconstruction evaluation pending. Run "
-            "`python -m hf_release.eval.reconstruction` to populate this table._\n"
-        )
+        return ""
+
+    fp32_nets = (fp32_eval_results or {}).get("networks", {})
+    fp32_summary = (fp32_eval_results or {}).get("summary", {})
+    fp32_col_hdr = "FP32 Baseline (Step 0 → 10)" if fp32_nets else "Official FP32 (Step 0 → 10)"
+    q_col_hdr = (
+        "Quantized + `theta-kernels` (Step 0 → 10)"
+        if is_kernels_eval
+        else "Quantized (Step 0 → 10)"
+    )
 
     nets = eval_results.get("networks", {})
     summary = eval_results.get("summary", {})
     lines = [
-        "| Network | Metric | Original | Official FP32 (Step 0 → 10) | Quantized (Step 0 → 10) | Δ Refined vs FP32 | Weight $R^2$ (Step 10) | 128-d Emb Cos vs FP32 |",
+        f"| Network | Metric | Original | {fp32_col_hdr} | {q_col_hdr} | Δ Refined vs FP32 | Weight $R^2$ (Step 10) | 128-d Emb Cos vs FP32 |",
         "|---|---|---:|---:|---:|---:|---:|---:|",
     ]
     for net_name in EVAL_NETWORK_NAMES:
         spec = EVAL_NETWORK_SPECS[net_name]
         row = nets.get(net_name)
+        fp32_row = fp32_nets.get(net_name)
         is_lm = spec.task_type == "lm"
         metric_lbl = "NLL ↓" if is_lm else "Top-1 ↑"
         fmt = ".2f" if is_lm else ".1f"
         sfx = "" if is_lm else "%"
 
         orig_val = row["original_metric"] if row else blog_orig.get(net_name)
-        fp32_s0 = blog_s0.get(net_name)
-        fp32_ref = blog_ref.get(net_name)
+        fp32_s0 = fp32_row.get("step0_metric") if fp32_row else blog_s0.get(net_name)
+        fp32_ref = fp32_row.get("refined_metric") if fp32_row else blog_ref.get(net_name)
         fp32_str = (
             f"{_fmt_num(fp32_s0, fmt, sfx)} → {_fmt_num(fp32_ref, fmt, sfx)}"
             if fp32_s0 is not None and fp32_ref is not None
@@ -284,23 +295,41 @@ def _render_reconstruction_table(
 
     # Vision average row (6 vision networks, matching Weight Space Labs' official table)
     v_orig = summary.get("vision_avg_original_top1", blog_orig.get("vision_avg"))
-    v_fp32_s0 = blog_s0.get("vision_avg")
-    v_fp32_ref = blog_ref.get("vision_avg")
+    v_fp32_s0 = fp32_summary.get("vision_avg_step0_top1", blog_s0.get("vision_avg"))
+    v_fp32_ref = fp32_summary.get("vision_avg_refined_top1", blog_ref.get("vision_avg"))
     v_q_s0 = summary.get("vision_avg_step0_top1")
     v_q_ref = summary.get("vision_avg_refined_top1")
     v_delta = (
-        f"{(v_q_ref - v_fp32_ref):+.1f}%"
+        f"{(v_q_ref - v_fp32_ref):+.2f}%"
         if v_q_ref is not None and v_fp32_ref is not None
         else "—"
     )
     mean_cos = summary.get("mean_embedding_cosine_sim_128d")
     lines.append(
         f"| **Vision Average (6 nets)** | **Top-1 ↑** | **{_fmt_num(v_orig, '.1f', '%')}** | "
-        f"**{_fmt_num(v_fp32_s0, '.1f', '%')} → {_fmt_num(v_fp32_ref, '.1f', '%')}** | "
-        f"**{_fmt_num(v_q_s0, '.1f', '%')} → {_fmt_num(v_q_ref, '.1f', '%')}** | "
+        f"**{_fmt_num(v_fp32_s0, '.2f', '%')} → {_fmt_num(v_fp32_ref, '.2f', '%')}** | "
+        f"**{_fmt_num(v_q_s0, '.2f', '%')} → {_fmt_num(v_q_ref, '.2f', '%')}** | "
         f"**{v_delta}** | — | **{_fmt_num(mean_cos, '.5f')}** |"
     )
-    return "\n".join(lines) + "\n"
+
+    note_block = ""
+    if is_kernels_eval and eager_eval_results is not None:
+        es = eager_eval_results.get("summary", {})
+        e_s0 = es.get("vision_avg_step0_top1")
+        e_ref = es.get("vision_avg_refined_top1")
+        e_nll = es.get("gpt2_lm1b_refined_nll")
+        if e_s0 is not None and e_ref is not None and e_ref < e_s0 - 3.0:
+            note_block = (
+                f"\n> **Important — Use `theta-kernels` for Refinement / Latent Optimization:** "
+                f"Without `accelerate_theta(pipeline)`, eager `TorchAO` INT8 matches FP32 on forward "
+                f"encode/decode ({e_s0:.2f}% Vision Avg at Step 0) **but collapses during 10-step "
+                f"refinement** ({e_ref:.2f}% Vision Avg, GPT-2 NLL {e_nll:.2f}) due to inaccurate "
+                f"autograd gradients through `Int8Tensor`. Wrapping the pipeline with "
+                f"`accelerate_theta(pipeline)` from [`theta-kernels`]({GITHUB_REPO_URL}) fixes "
+                f"backward gradient fidelity (`> 0.998` cosine vs FP32) and delivers the results above "
+                f"while running **1.3–1.95× faster than BF16**.\n"
+            )
+    return "\n".join(lines) + "\n" + note_block
 
 
 def _render_latent_opt_table(
@@ -517,6 +546,9 @@ def generate_model_card(
     namespace: str = DEFAULT_HF_NAMESPACE,
     manifest: dict[str, Any] | None = None,
     eval_results: dict[str, Any] | None = None,
+    fp32_eval_results: dict[str, Any] | None = None,
+    eager_eval_results: dict[str, Any] | None = None,
+    is_kernels_eval: bool = False,
     latent_opt_results: dict[str, Any] | None = None,
     bench_results: dict[str, Any] | None = None,
     extra_bench_results: list[dict[str, Any]] | None = None,
@@ -647,11 +679,18 @@ def generate_model_card(
     if eval_results is not None:
         benchmark_sections.append(
             f"### {sec_idx}. 7-Network Reconstruction, 10-Step Latent Refinement & Embedding Preservation (Blog §5.2–§5.3)\n\n"
-            f'Evaluated directly through unmodified `WeightSpacePipeline.from_pretrained("{repo_id}")` following '
-            "Weight Space Labs' official `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
+            f'Evaluated directly through unmodified `WeightSpacePipeline.from_pretrained("{repo_id}")` '
+            + ("accelerated with `theta_kernels.accelerate_theta` " if is_kernels_eval else "")
+            + "following Weight Space Labs' official `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
             "on 512 training images for ResNets) and `embed.ipynb` (128-d mean-pooled valid-token latent embedding "
-            "cosine similarity vs FP32).\n\n"
-            + _render_reconstruction_table(backbone, eval_results)
+            "cosine similarity vs FP32, compared apples-to-apples against our measured FP32 baseline in the same harness).\n\n"
+            + _render_reconstruction_table(
+                backbone,
+                eval_results,
+                fp32_eval_results=fp32_eval_results,
+                eager_eval_results=eager_eval_results,
+                is_kernels_eval=is_kernels_eval,
+            )
         )
         sec_idx += 1
     if latent_opt_results is not None:
@@ -834,6 +873,9 @@ def write_model_card(
     namespace: str = DEFAULT_HF_NAMESPACE,
     manifest: dict[str, Any] | None = None,
     eval_results: dict[str, Any] | None = None,
+    fp32_eval_results: dict[str, Any] | None = None,
+    eager_eval_results: dict[str, Any] | None = None,
+    is_kernels_eval: bool = False,
     latent_opt_results: dict[str, Any] | None = None,
     bench_results: dict[str, Any] | None = None,
     extra_bench_results: list[dict[str, Any]] | None = None,
@@ -845,6 +887,9 @@ def write_model_card(
         namespace=namespace,
         manifest=manifest,
         eval_results=eval_results,
+        fp32_eval_results=fp32_eval_results,
+        eager_eval_results=eager_eval_results,
+        is_kernels_eval=is_kernels_eval,
         latent_opt_results=latent_opt_results,
         bench_results=bench_results,
         extra_bench_results=extra_bench_results,
