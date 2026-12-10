@@ -83,6 +83,8 @@ Unlike autoregressive LLM decoding (`M = 1` token per step, memory-bandwidth bou
 - **Real speedups require `W8A8` Tensor Core GEMMs** (`FP8` on SM 8.9+ via `torch._scaled_mm`, `INT8` on SM 8.0+ via `torch._int_mm`) paired with fused Triton epilogues that eliminate extra HBM round-trips for dynamic per-row quantization.
 - **Refinement & latent optimization spend ~67% of their time in `backward()`** (`dX = dY @ W` through the frozen decoder). Using quantized Tensor-Core `dX = dY_q @ W_q` backward cuts 10-step refine and latent-optimization latency in half (`1,209 ms → 594.5 ms` on RTX 4090) while preserving gradient cosine similarity at **`> 0.999`**.
 
+> **Deep Dive:** See [`docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md`](docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md) for the full breakdown of how each format (`nvfp4`, `w4a16-autoround`, `fp8`, `int8-w8a8`) and `theta-kernels` backward mode (`bf16-bwd`, `fp8-bwd`, `int8-bwd`) holds up across 10-step refinement, ~4k-step latent optimization, and gradient-fidelity benchmarks.
+
 ---
 
 ## Benchmarks
@@ -239,7 +241,8 @@ theta-quant/
 ├── quantize/            # BF16, FineGrainedFP8, SmoothQuant+TorchAO INT8, AutoRound W4A16 & NVFP4 exporters
 ├── eval/                # Official Blog §5.2–5.4 7-network recon, 128-d embedding & SmallCNN latent-opt suite
 ├── cards/               # HF model card generator & Hub publisher
-├── benchmarks/          # Verified RTX 4090 (SM89) & RTX 3090 Ti (SM86) CUDA-event JSONs & manifests
+├── benchmarks/          # Verified RTX 4090 (SM89), RTX 3090 Ti (SM86) & RTX 2080 Ti (SM75) JSONs & manifests
+├── docs/                # Technical deep dives (quantized backward & latent refinement analysis)
 ├── tests/               # 73 unit & end-to-end integration tests
 ├── specs.py             # Shared architecture specs & eval-exclusion contract
 └── run_pipeline.py      # Resumable end-to-end CLI orchestrator
