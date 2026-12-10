@@ -41,6 +41,7 @@ class KernelConfig:
     compile_mode: Optional[str] = None
     fp8_use_fast_accum: bool = True
     fp8_repack_per_channel: bool = False
+    compute_dtype: Optional[str] = "auto"  # "auto" | "fp16" | "bf16" | None
 
 
 def _detect_linear_mode(linear: nn.Module) -> str:
@@ -315,6 +316,37 @@ def _infer_model_mode(autoencoder: nn.Module) -> str:
     return "bf16"
 
 
+def _resolve_turing_compute_dtype(autoencoder: nn.Module, compute_dtype: Optional[str]) -> Optional[torch.dtype]:
+    """Resolve optional compute/epilogue dtype cast (auto-promotes BF16 -> FP16 on Turing SM < 8.0).
+
+    Turing GPUs (SM 7.5, e.g. RTX 2080 Ti / T4) lack native BF16 Tensor Cores and fall back to
+    software BF16 GEMMs and O(T^2) MATH SDPA. Casting the autoencoder's non-core compute/epilogue
+    dtype to FP16 unlocks native FP16 HMMA Tensor Cores, Cutlass Memory-Efficient SDPA, and
+    105+ TOPS INT8 IMMA Tensor Cores while preserving INT8/FP32 weight buffers.
+    """
+    if compute_dtype is None:
+        return None
+    if compute_dtype == "fp16":
+        return torch.float16
+    if compute_dtype == "bf16":
+        return torch.bfloat16
+    if compute_dtype != "auto":
+        raise ValueError(
+            f"Unsupported compute_dtype={compute_dtype!r}; expected 'auto', 'fp16', 'bf16', or None."
+        )
+    try:
+        param = next(autoencoder.parameters())
+    except StopIteration:
+        return None
+    if param.device.type == "cuda" and torch.cuda.is_available():
+        cc = torch.cuda.get_device_capability(param.device)
+        out_layer = getattr(getattr(autoencoder, "encoder", None), "output_layer", None)
+        cur_dtype = out_layer.weight.dtype if (out_layer is not None and hasattr(out_layer, "weight")) else param.dtype
+        if cc < (8, 0) and cur_dtype == torch.bfloat16:
+            return torch.float16
+    return None
+
+
 def accelerate_theta(
     pipeline: Any,
     mode: str = "auto",
@@ -323,6 +355,7 @@ def accelerate_theta(
     compile_mode: Optional[str] = None,
     *,
     fp8_repack_per_channel: bool = False,
+    compute_dtype: Optional[str] = "auto",
     config: Optional[KernelConfig] = None,
 ) -> Any:
     """Accelerate a Theta ``WeightSpacePipeline`` or ``ThetaModel`` in-place with fused kernels.
@@ -338,6 +371,9 @@ def accelerate_theta(
         fuse_ops: Enable fused LayerNorm/AdaLN->INT8, GELU->INT8, and QK-RMSNorm kernels.
         compile_mode: Optional ``torch.compile`` mode (e.g. ``"default"``, ``"reduce-overhead"``,
             ``"max-autotune-no-cudagraphs"``) applied to the fixed-shape encoder/decoder stacks.
+        compute_dtype: Non-core compute/epilogue dtype: ``"auto"`` (automatically promotes
+            ``bfloat16`` to ``float16`` on Turing SM < 8.0 GPUs such as RTX 2080 Ti / T4,
+            leaving Ampere/Ada/Hopper/Blackwell unchanged), ``"fp16"``, ``"bf16"``, or ``None``.
         config: Optional ``KernelConfig`` instance (overrides individual keyword arguments).
 
     Returns:
@@ -352,6 +388,7 @@ def accelerate_theta(
             fuse_ops=fuse_ops,
             compile_mode=compile_mode,
             fp8_repack_per_channel=fp8_repack_per_channel,
+            compute_dtype=compute_dtype,
         )
     )
     autoencoder = _extract_autoencoder(pipeline)
@@ -366,6 +403,7 @@ def accelerate_theta(
         compile_mode=cfg.compile_mode,
         fp8_use_fast_accum=cfg.fp8_use_fast_accum,
         fp8_repack_per_channel=cfg.fp8_repack_per_channel,
+        compute_dtype=cfg.compute_dtype,
     )
 
     for side in (autoencoder.encoder, autoencoder.decoder):
@@ -374,7 +412,14 @@ def accelerate_theta(
             [AcceleratedBlock(blk, resolved_cfg, resolved_mode) for blk in gpt.transformer]
         )
         gpt.transformer = new_blocks
-        if resolved_cfg.compile_mode is not None:
+
+    target_dtype = _resolve_turing_compute_dtype(autoencoder, resolved_cfg.compute_dtype)
+    if target_dtype is not None:
+        autoencoder.to(dtype=target_dtype)
+
+    if resolved_cfg.compile_mode is not None:
+        for side in (autoencoder.encoder, autoencoder.decoder):
+            attr_name, gpt = _get_gpt_stack(side)
             compiled = torch.compile(gpt, mode=resolved_cfg.compile_mode)
             setattr(side, attr_name, compiled)
 

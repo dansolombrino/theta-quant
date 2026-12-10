@@ -124,30 +124,57 @@ All latency, throughput, peak VRAM, output cosine (`cos`), and autograd gradient
 | **`theta-200M`** | RTX 4090 (`bs=2`) | `fp8+kernels(fp8-bwd)` | **2.81** | **94.6** | **1.33× / 1.09×** | **5.80× / 4.49×** | 0.99976 / 0.99964 |
 | **`theta-200M`** | RTX 3090 Ti (`bs=2`) | `int8-w8a8+kernels(int8-bwd)` | **6.14** | **195.5** | **1.28× / 1.35×** | **4.82× / 5.50×** | 0.99990 / 0.99976 |
 
-### 7-Network Reconstruction & 10-Step Refinement Accuracy (Blog §5.2–§5.3)
+### Turing (`SM 7.5`, 11 GB RTX 2080 Ti) — Automatic FP16 + INT8 `IMMA` Acceleration
+
+Turing GPUs (RTX 2080 Ti, Tesla T4, Quadro RTX) have **no native BF16 Tensor Cores** (`BF16` GEMMs run 1.5× slower than FP32, and `BF16` SDPA falls back to `O(T²)` MATH attention, causing `theta-3B` to OOM on 11 GB). Calling `accelerate_theta(pipeline)` automatically detects `SM < 8.0` and promotes non-core compute/epilogues/SDPA to **native `FP16` (HMMA + Cutlass Memory-Efficient SDPA)** while running core linears on **105.5 TOPS `INT8` (`torch._int_mm` IMMA)**:
+
+| Backbone | Mode (RTX 2080 Ti, 11 GB) | Encode (ms/win) ↓ | Decode (ms/win) ↓ | 10-Step Refine (ms/win) ↓ | Peak VRAM (GiB) ↓ | Speedup vs BF16 (Enc / Ref) ↑ | Speedup vs FP16 (Enc / Ref) ↑ |
+|---|---|---:|---:|---:|---:|---:|---:|
+| **`theta-3B`** (`bs=1`) | `fp32` / `bf16` (emulated) | OOM | OOM | OOM | >11.0 | — | — |
+| **`theta-3B`** (`bs=1`) | `fp16` (HMMA + Eff-SDPA) | 194.50 | 201.48 | 5,004.9 | 8.87 | — | 1.00× / 1.00× |
+| **`theta-3B`** (`bs=1`) | **`int8+kernels(fp16-ep, fp16-bwd)`** | **141.92** | **143.76** | 5,207.0 | **5.49** | — | **1.37×** / 0.96× |
+| **`theta-3B`** (`bs=1`) | **`int8+kernels(fp16-ep, int8-bwd)`** | 175.74 | 176.76 | **4,383.5** | **6.84** | — | 1.11× / **1.14×** |
+| **`theta-3B`** (`bs=2`) | **`int8+kernels(fp16-ep, int8-bwd)`** | **169.55** | **172.89** | 4,719.5 | **9.01** | — | 1.15× / 1.06× |
+| **`theta-1B`** (`bs=1`) | `fp32` (official) | 251.23 | 256.44 | 7,459.0 | 5.96 | 1.63× / 1.25× | 0.33× / 0.30× |
+| **`theta-1B`** (`bs=1`) | `bf16` (emulated on SM 7.5) | 410.00 | 422.22 | 9,327.7 | 6.84 | 1.00× / 1.00× | 0.20× / 0.24× |
+| **`theta-1B`** (`bs=1`) | `fp16` (HMMA + Eff-SDPA) | 83.29 | 87.26 | 2,235.6 | 3.36 | 4.92× / 4.17× | 1.00× / 1.00× |
+| **`theta-1B`** (`bs=1`) | **`int8+kernels(fp16-ep, fp16-bwd)`** | **50.97** | **54.37** | 1,974.0 | **2.17** | **8.04×** / 4.73× | **1.63×** / 1.13× |
+| **`theta-1B`** (`bs=1`) | **`int8+kernels(fp16-ep, int8-bwd)`** | **53.47** | **57.36** | **1,655.1** | **2.60** | **7.67× / 5.64×** | **1.56× / 1.35×** |
+| **`theta-200M`** (`bs=2`) | `bf16` (emulated on SM 7.5) | 121.55 | 122.47 | 2,784.0 | 4.19 | 1.00× / 1.00× | 0.20× / 0.24× |
+| **`theta-200M`** (`bs=2`) | `fp16` (HMMA + Eff-SDPA) | 24.25 | 25.70 | 669.8 | 1.54 | 5.01× / 4.16× | 1.00× / 1.00× |
+| **`theta-200M`** (`bs=2`) | **`int8+kernels(fp16-ep, int8-bwd)`** | **14.58** | **15.26** | **477.8** | **1.25** | **8.34× / 5.83×** | **1.66× / 1.40×** |
+
+### 7-Network Reconstruction & 10-Step Refinement Accuracy (Blog §5.2–§5.3, All 15 Checkpoints)
 
 Evaluated end-to-end through unmodified `WeightSpacePipeline.from_pretrained(...)` across 6 vision networks (ResNet-18 CIFAR-10/100/ImageNet, ResNet-50 ImageNet, ViT-S CIFAR-10/ImageNet) and GPT-2 LM1B (apples-to-apples against our measured FP32 baseline in the same harness; raw JSONs in [`benchmarks/recon/`](benchmarks/recon/)):
 
 | Backbone | Variant | Vision Avg (Step 0 → 10) ↑ | Δ Refined vs FP32 | GPT-2 LM1B NLL (Step 10) ↓ | Mean 128-d Emb Cos ↑ |
 |---|---|---:|---:|---:|---:|
 | **`theta-3B`** | `fp32` (baseline) | 54.94% → 60.51% | — | 6.45 | 1.0000 |
+| **`theta-3B`** | **`bf16`** (2.00×) | **55.24% → 60.39%** | **-0.12%** | 6.47 | **0.9988** |
+| **`theta-3B`** | **`fp8`** (3.88×) | **54.82% → 60.38%** | **-0.13%** | **6.46** | **0.9618** |
 | **`theta-3B`** | `int8-w8a8` (eager TorchAO) | 55.20% → 18.96% *(bwd collapse)* | -41.55% | 16.77 | 0.9865 |
-| **`theta-3B`** | **`int8-w8a8` + `theta-kernels`** | **55.06% → 60.34%** | **-0.17%** | **6.43** | **0.9865** |
-| **`theta-3B`** | **`w4a16-autoround` (7.15× smaller)** | **54.80% → 59.80%** | **-0.71%** | **6.50** | **0.9314** |
+| **`theta-3B`** | **`int8-w8a8` + `theta-kernels`** (3.88×) | **55.06% → 60.34%** | **-0.17%** | **6.43** | **0.9865** |
+| **`theta-3B`** | **`nvfp4`** (6.61×) | **53.83% → 60.21%** | **-0.30%** | **6.48** | **0.9519** |
+| **`theta-3B`** | **`w4a16-autoround`** (7.15×) | **54.80% → 59.80%** | **-0.71%** | 6.50 | 0.9314 |
 | **`theta-1B`** | `fp32` (baseline) | 47.63% → 54.94% | — | 6.47 | 1.0000 |
-| **`theta-1B`** | **`bf16`** | **46.96% → 54.93%** | **-0.01%** | 6.64 | **0.9984** |
-| **`theta-1B`** | **`fp8` (3.85× smaller)** | **44.43% → 54.88%** | **-0.06%** | 6.80 | 0.8088 |
+| **`theta-1B`** | **`bf16`** (2.00×) | **46.96% → 54.93%** | **-0.01%** | 6.64 | **0.9984** |
+| **`theta-1B`** | **`fp8`** (3.85×) | **44.43% → 54.88%** | **-0.06%** | 6.80 | 0.8088 |
 | **`theta-1B`** | `int8-w8a8` (eager TorchAO) | 44.83% → 20.01% *(bwd collapse)* | -34.93% | 10.08 | 0.9679 |
-| **`theta-1B`** | **`int8-w8a8` + `theta-kernels`** | **44.78% → 54.41%** | **-0.53%** | 6.95 | **0.9684** |
+| **`theta-1B`** | **`int8-w8a8` + `theta-kernels`** (3.84×) | **44.78% → 54.41%** | **-0.53%** | 6.95 | **0.9684** |
+| **`theta-1B`** | **`nvfp4`** (6.47×) | **38.08% → 53.21%** | **-1.73%** | **7.03** | **0.8599** |
+| **`theta-1B`** | **`w4a16-autoround`** (6.98×) | **32.11% → 53.00%** | **-1.94%** | 7.57 | 0.8209 |
 | **`theta-200M`** | `fp32` (baseline) | 37.98% → 43.93% | — | 6.98 | 1.0000 |
-| **`theta-200M`** | **`bf16`** | **36.61% → 43.98%** | **+0.05%** | 7.09 | **0.9973** |
-| **`theta-200M`** | **`fp8` (3.74× smaller)** | **36.45% → 43.61%** | **-0.32%** | **6.92** | 0.8382 |
+| **`theta-200M`** | **`bf16`** (2.00×) | **36.61% → 43.98%** | **+0.05%** | 7.09 | **0.9973** |
+| **`theta-200M`** | **`fp8`** (3.74×) | **36.45% → 43.61%** | **-0.32%** | **6.92** | 0.8382 |
 | **`theta-200M`** | `int8-w8a8` (eager TorchAO) | 34.78% → 27.48% *(bwd collapse)* | -16.45% | 8.55 | 0.9752 |
-| **`theta-200M`** | **`int8-w8a8` + `theta-kernels`** | **35.13% → 42.46%** | **-1.47%** | 6.99 | **0.9748** |
-| **`theta-200M`** | **`w4a16-autoround` (6.47× smaller)** | **33.22% → 41.30%** | **-2.63%** | 7.15 | 0.7225 |
+| **`theta-200M`** | **`int8-w8a8` + `theta-kernels`** (3.73×) | **35.13% → 42.46%** | **-1.47%** | 6.99 | **0.9748** |
+| **`theta-200M`** | **`nvfp4`** (6.05×) | **34.53% → 42.61%** | **-1.32%** | **6.96** | 0.7993 |
+| **`theta-200M`** | **`w4a16-autoround`** (6.47×) | **33.22% → 41.30%** | **-2.63%** | 7.15 | 0.7225 |
 
-> **Key finding across all 3 backbones:** Eager `TorchAO` INT8 matches FP32 on forward encode/decode (Step 0) but collapses during 10-step refinement (`-16.5%` to `-41.6%`) due to broken backward gradients through `Int8Tensor`. Applying `accelerate_theta(pipeline)` from `theta-kernels` simultaneously rescues refinement accuracy to within **-0.17% of FP32 on `theta-3B`** (and **-0.53% on `theta-1B`**) while delivering **1.30–1.95× speedup over BF16**.
-> *(Remaining variants — `theta-3B-{bf16,fp8,nvfp4}`, `theta-1B-{w4a16,nvfp4}`, `theta-200M-nvfp4`, and 3-seed `SmallCNN` latent-opt sweeps — are running now and will be added as they complete.)*
+> **Two key findings across all 3 backbones:**
+> 1. **INT8 Refinement Rescue:** Eager `TorchAO` INT8 matches FP32 on forward encode/decode (Step 0) but collapses during 10-step refinement (`-16.5%` to `-41.6%`) due to inaccurate backward gradients through `Int8Tensor`. Applying `accelerate_theta(pipeline)` from `theta-kernels` simultaneously rescues refinement accuracy to within **-0.17% of FP32 on `theta-3B`** (and **-0.53% on `theta-1B`**) while running **1.30–1.95× faster than BF16** (and **5.6–8.3× faster than BF16 on Turing**).
+> 2. **4-bit NVFP4 beats INT4 AutoRound everywhere:** `nvfp4` beats `w4a16-autoround` on every single backbone in Vision Avg (`3B: 60.21% vs 59.80%`, `1B: 53.21% vs 53.00%`, `200M: 42.61% vs 41.30%`), GPT-2 NLL (`6.48 vs 6.50`, `7.03 vs 7.57`, `6.96 vs 7.15`), and 128-d embedding cosine (`0.952 vs 0.931` on `3B`), reaching within **-0.30% of FP32 on `theta-3B` at 6.61× compression**.
 
 ---
 
