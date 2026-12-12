@@ -1,0 +1,104 @@
+{
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "compute_capability": "8.9",
+  "profile": "rtx4090-bs8",
+  "backbones": {
+    "theta-3B": {
+      "bf16": {
+        "variant": "bf16",
+        "repo": "dansolombrino/theta-3B-bf16",
+        "dtype": "torch.bfloat16",
+        "ref10_status": "OOM"
+      },
+      "int8-v4": {
+        "variant": "int8-v4",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 466.8,
+        "ref_vram_gib": 17.13,
+        "ref10_g_status": "OOM"
+      },
+      "int8-v4-lowmem": {
+        "variant": "int8-v4-lowmem",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 493.5,
+        "ref_vram_gib": 15.76,
+        "ref10_x": 0.95,
+        "ref_out_cos": 1.0006,
+        "ref_grad_cos": 0.99871,
+        "ref10_g_status": "OOM"
+      },
+      "int8-v4-ckpt": {
+        "variant": "int8-v4-ckpt",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 674.4,
+        "ref_vram_gib": 7.25,
+        "ref10_x": 0.69,
+        "ref_out_cos": 1.00052,
+        "ref_grad_cos": 0.9978,
+        "ref10_g_ms": 680.5,
+        "ref10_g_vram_gib": 5.13,
+        "ref10_g_x": 0.69,
+        "ref_g_out_cos": 0.9997,
+        "ref_g_grad_cos": 0.99773,
+        "ref10_refiner_ms": 665.7,
+        "ref10_refiner_vram_gib": 5.15,
+        "ref10_refiner_x": 0.7
+      },
+      "fp8-v4-sm89": {
+        "variant": "fp8-v4-sm89",
+        "repo": "dansolombrino/theta-3B-fp8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 538.9,
+        "ref_vram_gib": 16.91,
+        "ref10_x": 0.87,
+        "ref_out_cos": 1.00023,
+        "ref_grad_cos": 0.99788,
+        "ref10_g_status": "OOM"
+      },
+      "fp8-v4-lowmem": {
+        "variant": "fp8-v4-lowmem",
+        "repo": "dansolombrino/theta-3B-fp8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 604.1,
+        "ref_vram_gib": 15.43,
+        "ref10_x": 0.77,
+        "ref_out_cos": 1.00019,
+        "ref_grad_cos": 0.99798,
+        "ref10_g_status": "OOM"
+      },
+      "fp8-v4-ckpt": {
+        "variant": "fp8-v4-ckpt",
+        "repo": "dansolombrino/theta-3B-fp8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 814.5,
+        "ref_vram_gib": 6.93,
+        "ref10_x": 0.57,
+        "ref_out_cos": 1.0002,
+        "ref_grad_cos": 0.99783,
+        "ref10_g_ms": 822.5,
+        "ref10_g_vram_gib": 5.18,
+        "ref10_g_x": 0.57,
+        "ref_g_out_cos": 0.99946,
+        "ref_g_grad_cos": 0.99777,
+        "ref10_refiner_ms": 800.9,
+        "ref10_refiner_vram_gib": 5.14,
+        "ref10_refiner_x": 0.58
+      },
+      "nvfp4-v4-native": {
+        "variant": "nvfp4-v4-native",
+        "repo": "dansolombrino/theta-3B-nvfp4",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 473.5,
+        "ref_vram_gib": 14.54,
+        "ref10_x": 0.99,
+        "ref_out_cos": 0.99964,
+        "ref_grad_cos": 0.99587,
+        "ref10_g_status": "OOM"
+      }
+    }
+  },
+  "batch_size": 8
+}

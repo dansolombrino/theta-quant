@@ -109,10 +109,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "transformers>=5.0"],
         "extra_tags": ["quantized", "fp8", "float8", "finegrained-fp8"],
         "hardware": {
+            "Turing (RTX 2080 Ti / T4, SM75)": "Dequantized FP16 fallback",
             "Ampere (RTX 3090 / A100, SM80/86)": "Dequantized BF16 fallback (drop-in)",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native FP8 Tensor Cores (`theta-kernels` up to 2.0× vs BF16)",
-            "Hopper (H100 / H200, SM90)": "Native FP8 Tensor Cores (`theta-kernels`)",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native FP8 Tensor Cores (`theta-kernels`)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native FP8 Tensor Cores (`theta-kernels` v4: up to 2.52× decode, 3.03× 7-net refine, 5.59× latent opt vs BF16; zero-`W^T` `low_memory=True`)",
+            "Hopper (H100 / H200, SM90)": "Native FP8 Tensor Cores (`theta-kernels` v4)",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native FP8 Tensor Cores (`theta-kernels` v4)",
         },
         "expected_compression": 3.85,
     },
@@ -128,10 +129,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "torchao>=0.10"],
         "extra_tags": ["quantized", "int8", "w8a8", "smoothquant", "torchao"],
         "hardware": {
-            "Ampere (RTX 3090 / A100, SM80/86)": "Native INT8 Tensor Cores (`theta-kernels` `torch._int_mm`, up to 1.46× vs BF16)",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` `torch._int_mm`, up to 1.95× vs BF16)",
-            "Hopper (H100 / H200, SM90)": "Native INT8 Tensor Cores (`theta-kernels` `torch._int_mm`)",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native INT8 Tensor Cores (`theta-kernels` `torch._int_mm`)",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Native INT8 IMMA + auto FP16 (`theta-kernels` v4: up to 1.85× decode / 1.69× refine vs FP16; fits `theta-3B` on 11 GB)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native INT8 Tensor Cores (`theta-kernels` v4: up to 1.97× decode / 1.81× refine vs BF16)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` v4: up to 2.90× decode, 3.53× 7-net refine, 5.54× latent opt vs BF16)",
+            "Hopper (H100 / H200, SM90)": "Native INT8 Tensor Cores (`theta-kernels` v4)",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native INT8 Tensor Cores (`theta-kernels` v4)",
         },
         "expected_compression": 3.85,
     },
@@ -147,10 +149,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "compressed-tensors>=0.15"],
         "extra_tags": ["quantized", "int4", "w4a16", "autoround", "compressed-tensors"],
         "hardware": {
-            "Ampere (RTX 3090 / A100, SM80/86)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Hopper (H100 / H200, SM90)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Drop-in BF16-speed unpack + full autograd refinement",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Signed W4A8 kernels (`theta-kernels` v4: up to 1.78× decode / 1.55× refine vs FP16 in 3.81 GiB)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Signed W4A8 kernels (`theta-kernels` v4: up to 1.87× decode / 1.74× refine vs BF16 in 4.70 GiB) + drop-in BF16 unpack",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Signed W4A8 kernels (`theta-kernels` v4: up to 2.75× decode, 3.46× 7-net refine, 6.06× latent opt vs BF16) + drop-in BF16 unpack",
+            "Hopper (H100 / H200, SM90)": "Signed W4A8 kernels (`theta-kernels` v4) + drop-in BF16 unpack",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Signed W4A8 kernels (`theta-kernels` v4) + drop-in BF16 unpack",
         },
         "expected_compression": 6.9,
     },
@@ -166,10 +169,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "compressed-tensors>=0.15"],
         "extra_tags": ["quantized", "fp4", "nvfp4", "compressed-tensors"],
         "hardware": {
-            "Ampere (RTX 3090 / A100, SM80/86)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Hopper (H100 / H200, SM90)": "Drop-in BF16-speed unpack + full autograd refinement",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native Blackwell FP4 Tensor Cores + drop-in unpack",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Native NVFP4 emulation (`theta-kernels` v4: up to 1.75× decode / 1.43× refine vs FP16 in 3.86 GiB; `1.34 GiB` latent opt)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native NVFP4 emulation (`theta-kernels` v4: up to 1.86× decode / 1.72× refine vs BF16 in 4.81 GiB) + drop-in BF16 unpack",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native NVFP4 emulation (`theta-kernels` v4: up to 2.71× decode, 3.42× 7-net refine, 4.97× latent opt vs BF16; `1.34 GiB` lowmem)",
+            "Hopper (H100 / H200, SM90)": "Native NVFP4 emulation (`theta-kernels` v4) + drop-in BF16 unpack",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native Blackwell FP4 Tensor Cores + `theta-kernels` v4 / drop-in unpack",
         },
         "expected_compression": 6.4,
     },
@@ -746,6 +750,65 @@ def generate_model_card(
         )
     )
 
+    if variant == "nvfp4":
+        kernels_snippet = f"""from theta_kernels import accelerate_theta, load_theta_pipeline
+
+# Keep NVFP4 weights compressed on load (~1.7-5.5 s vs ~50 s CPU dequant)
+pipeline = load_theta_pipeline("{repo_id}", device="cuda", native_nvfp4=True)
+pipeline = accelerate_theta(
+    pipeline,
+    mode="w4a8",
+    backward_mode="w4a8",
+    fuse_ops=True,
+    attention_mode="sage",
+    low_memory=False,  # set True for zero-W^T adjoint backward (1.34 GiB lopt126 on 3B)
+)"""
+    elif variant == "w4a16-autoround":
+        kernels_snippet = f"""from theta import WeightSpacePipeline
+from theta_kernels import accelerate_theta
+
+pipeline = WeightSpacePipeline.from_pretrained("{repo_id}").to("cuda")
+pipeline = accelerate_theta(
+    pipeline,
+    mode="w4a8",
+    backward_mode="w4a8",
+    fuse_ops=True,
+    attention_mode="sage",
+)"""
+    elif variant == "fp8":
+        kernels_snippet = f"""from theta import WeightSpacePipeline
+from theta_kernels import accelerate_theta
+
+pipeline = WeightSpacePipeline.from_pretrained("{repo_id}").to("cuda")
+pipeline = accelerate_theta(
+    pipeline,
+    mode="fp8",
+    backward_mode="fp8",
+    fuse_ops=True,
+    fp8_repack_per_channel=True,
+    fp8_sm89_f16_accum=True,
+    attention_mode="sage",
+    low_memory=True,  # lossless zero-W^T adjoint backward (-1.5 GiB VRAM on 3B)
+)"""
+    elif variant == "int8-w8a8":
+        kernels_snippet = f"""from theta import WeightSpacePipeline
+from theta_kernels import accelerate_theta
+
+pipeline = WeightSpacePipeline.from_pretrained("{repo_id}").to("cuda")
+pipeline = accelerate_theta(
+    pipeline,
+    mode="int8",
+    backward_mode="int8",
+    fuse_ops=True,
+    attention_mode="sage",
+)"""
+    else:
+        kernels_snippet = f"""from theta import WeightSpacePipeline
+from theta_kernels import accelerate_theta
+
+pipeline = WeightSpacePipeline.from_pretrained("{repo_id}").to("cuda")
+pipeline = accelerate_theta(pipeline, mode="auto", fuse_ops=True)"""
+
     card = f"""---
 {fm_yaml}
 ---
@@ -852,20 +915,16 @@ refined = EncodedModel(latents=refined_latents, state_dict=encoded.state_dict)
 reconstructed.load_state_dict(pipeline.decode(refined, batch_size=8).state_dict)
 ```
 
-### Optional: Fused Kernel Acceleration (`theta-kernels`)
+### Optional: Fused Kernel Acceleration (`theta-kernels` v4)
 
-For up to **2.0× faster** encode, decode, and differentiable 10-step refinement over BF16 (**~7–8× vs FP32**) on Ada/Hopper/Blackwell (FP8 & INT8) and **1.3–1.46× over BF16** on Ampere (INT8), wrap the loaded pipeline in-place with [`theta-kernels`]({GITHUB_REPO_URL}):
+For up to **2.90× faster** decode, **3.53× faster** 7-network 10-step refinement (**16.89× vs FP32**), and **6.06× faster** latent optimization over BF16 on Ada (RTX 4090), **1.86–1.97×** on Ampere (RTX 3090 Ti / 3080 Ti), and **1.75–1.85× vs FP16** on 11 GB Turing (RTX 2080 Ti) — including **native compressed NVFP4 emulation**, **1-pass signed W4A8**, **zero-`W^T` low-memory backward**, and **full-step CUDA graphs** — wrap the pipeline with [`theta-kernels`]({GITHUB_REPO_URL}):
 
 ```bash
 pip install "theta-kernels @ git+{GITHUB_REPO_URL}.git"
 ```
 
 ```python
-from theta import WeightSpacePipeline
-from theta_kernels import accelerate_theta
-
-pipeline = WeightSpacePipeline.from_pretrained("{repo_id}").to("cuda")
-pipeline = accelerate_theta(pipeline, mode="auto", fuse_ops=True)
+{kernels_snippet}
 ```
 
 ## License

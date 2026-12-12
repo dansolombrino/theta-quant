@@ -1,0 +1,70 @@
+{
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "batch_size": 8,
+  "window_size": 2048,
+  "variants": {
+    "bf16": {
+      "status": "oom_or_error",
+      "error": "CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 273.12 MiB is free. Including non-PyTorch memory, this process has 23.24 GiB memory in use. Of the al"
+    },
+    "int8-v2-equiv": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 484.8,
+      "eager_vram_gib": 19.74,
+      "graphed_err": "CUDA out of memory. Tried to allocate 288.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 293.12 MiB is free. Including non-PyTorch memory, this process has 23.22 GiB memo"
+    },
+    "int8-v3": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 485.2,
+      "eager_vram_gib": 17.13,
+      "grad_cos": 1.00018,
+      "graphed_err": "CUDA out of memory. Tried to allocate 192.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 119.12 MiB is free. Including non-PyTorch memory, this process has 23.39 GiB memo"
+    },
+    "int8-v3-lowmem": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 516.1,
+      "eager_vram_gib": 15.65,
+      "grad_cos": 0.99909,
+      "graphed_err": "CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 231.12 MiB is free. Including non-PyTorch memory, this process has 23.28 GiB memo"
+    },
+    "int8-v3-ckpt": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 708.8,
+      "eager_vram_gib": 7.14,
+      "grad_cos": 0.99794,
+      "graphed_ref10_ms_per_win": 700.4,
+      "graphed_vram_gib": 5.03,
+      "graphed_grad_cos": 0.99795
+    },
+    "fp8-v3-sm89": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 550.4,
+      "eager_vram_gib": 17.12,
+      "grad_cos": 0.98766,
+      "graphed_err": "CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 323.12 MiB is free. Including non-PyTorch memory, this process has 23.19 GiB memo"
+    },
+    "fp8-v3-lowmem": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 617.0,
+      "eager_vram_gib": 15.63,
+      "grad_cos": 0.98807,
+      "graphed_err": "CUDA out of memory. Tried to allocate 384.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 227.12 MiB is free. Including non-PyTorch memory, this process has 23.29 GiB memo"
+    },
+    "fp8-v3-ckpt": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 838.8,
+      "eager_vram_gib": 7.13,
+      "grad_cos": 0.98691,
+      "graphed_ref10_ms_per_win": 829.6,
+      "graphed_vram_gib": 5.02,
+      "graphed_grad_cos": 0.98673
+    },
+    "w4a16-v3-w4a8": {
+      "status": "ok",
+      "eager_ref10_ms_per_win": 661.0,
+      "eager_vram_gib": 15.02,
+      "grad_cos": 0.9654,
+      "graphed_err": "CUDA out of memory. Tried to allocate 192.00 MiB. GPU 0 has a total capacity of 23.52 GiB of which 85.12 MiB is free. Including non-PyTorch memory, this process has 23.42 GiB memor"
+    }
+  }
+}

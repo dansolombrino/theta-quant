@@ -18,6 +18,15 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from .fast_ops import (
+    SM89_F16ACC_WEIGHT_MAX,
+    fused_block128_fp8_f16acc_matmul,
+    fused_fp8_matmul,
+    fused_int8_matmul,
+    fused_w4a8_int4_g128_matmul,
+    pack_int4_g128_for_w4a8,
+    unpack_int4_g128_for_w4a8,
+)
 from .triton_ops import (
     FP8_E4M3_MAX,
     FP8_MIN_SCALE,
@@ -30,7 +39,49 @@ from .triton_ops import (
     fused_row_quant_int8,
     w8a8_block128_fp8_matmul,
 )
+from .v3_ops import (
+    fused_fp8_adjoint_matmul,
+    fused_fp8_splitk_matmul,
+    fused_gate_res_epilogue,
+    fused_int32_dequant_res_gate_epilogue,
+    fused_int8_adjoint_matmul,
+    fused_matmul_bhtd,
+    fused_mul_gate_quant_v3,
+    fused_w4a8_signed_matmul,
+    pack_int4_signed_for_w4a8,
+    unpack_int4_signed_for_w4a8,
+)
+from .v4_ops import (
+    _get_cc,
+    _ref_dequant_nvfp4,
+    compute_nvfp4_col_scale,
+    compute_w4_signed_col_scale,
+    fused_adjoint_fp8_splitk_l2_matmul,
+    fused_adjoint_int8_splitk_l2_matmul,
+    fused_c_attn_qk_rmsnorm,
+    fused_c_attn_sage_prep,
+    fused_cfc_gelu_g128_fp8,
+    fused_cproj_bwd_gelu_bwd_g128_fp8,
+    fused_fp8_splitk_l2_matmul,
+    fused_g128_fp8_adjoint_matmul,
+    fused_g128_fp8_matmul,
+    fused_int8_matmul_fp8_out,
+    fused_int8_splitk_l2_matmul,
+    fused_nvfp4_fp8_splitk_l2_matmul,
+    fused_w4a8_coalesced_splitk_l2_matmul,
+    unpack_nvfp4_to_int8,
+    unpack_nvfp4_to_int8_transposed,
+    unpack_w4_signed_to_int8,
+    unpack_w4_signed_to_int8_transposed,
+)
 
+
+def _is_sm89(device: torch.device) -> bool:
+    return device.type == "cuda" and _get_cc(device) == (8, 9)
+
+
+def _is_sm89_plus(device: torch.device) -> bool:
+    return device.type == "cuda" and _get_cc(device) >= (8, 9)
 
 def _safe_int_mm(a_int8: torch.Tensor, b_int8_t: torch.Tensor) -> torch.Tensor:
     """Execute ``a_int8 @ b_int8_t`` -> ``int32`` via ``torch._int_mm`` with alignment guards.
@@ -113,15 +164,7 @@ class _Int8W8A8LinearFn(torch.autograd.Function):
             x_2d = x_2d.contiguous()
 
         x_i8, x_scale = fused_row_quant_int8(x_2d)
-        acc = _safe_int_mm(x_i8, module.weight_int8.t())
-        out_2d = fused_int32_dequant_epilogue(
-            acc,
-            x_scale,
-            module.weight_scale,
-            bias=bias,
-            out_dtype=out_dtype,
-        )
-
+        out_2d = module._mm_int8(x_i8, x_scale, module.weight_int8, module.weight_scale, bias=bias, out_dtype=out_dtype)
         ctx.module = module
         ctx.orig_shape = orig_shape
         ctx.has_bias = bias is not None
@@ -140,16 +183,14 @@ class _Int8W8A8LinearFn(torch.autograd.Function):
         dx = None
         if ctx.needs_input_grad[0]:
             if module.backward_mode == "int8":
-                w_i8_t, w_scale_t = module._get_transposed_int8()
-                dy_i8, dy_scale = fused_row_quant_int8(dy_2d)
-                acc = _safe_int_mm(dy_i8, w_i8_t.t())
-                dx_2d = fused_int32_dequant_epilogue(
-                    acc,
-                    dy_scale,
-                    w_scale_t,
-                    bias=None,
-                    out_dtype=grad_dtype,
-                )
+                if module.zero_weight_transpose:
+                    dy_i8, dy_scale = fused_mul_gate_quant_v3(
+                        dy_2d, None, quant="int8", w_scale=module.weight_scale
+                    )
+                    dx_2d = module.backward_prequant_adjoint(dy_i8, dy_scale, out_dtype=grad_dtype)
+                else:
+                    dy_i8, dy_scale = fused_row_quant_int8(dy_2d)
+                    dx_2d = module.backward_prequant(dy_i8, dy_scale, out_dtype=grad_dtype)
             else:
                 # Exact BF16/FP32 dequantized dX = dY @ W
                 w_dequant = module.dequantize_weight(dtype=grad_dtype)
@@ -177,6 +218,7 @@ class FastInt8W8A8Linear(nn.Module):
         out_features: int,
         bias: bool = False,
         backward_mode: str = "bf16",
+        zero_weight_transpose: bool = False,
     ) -> None:
         super().__init__()
         if backward_mode not in ("bf16", "int8"):
@@ -184,6 +226,7 @@ class FastInt8W8A8Linear(nn.Module):
         self.in_features = in_features
         self.out_features = out_features
         self.backward_mode = backward_mode
+        self.zero_weight_transpose = zero_weight_transpose
 
         self.register_buffer(
             "weight_int8",
@@ -242,33 +285,283 @@ class FastInt8W8A8Linear(nn.Module):
         ):
             return self._cached_weight_int8_t, self._cached_weight_scale_t
 
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             w_t = (self.weight_int8.float() * self.weight_scale.unsqueeze(1)).t().contiguous()
             w_i8_t, w_scale_t = fused_row_quant_int8(w_t)
             self._cached_weight_int8_t = w_i8_t.contiguous()
             self._cached_weight_scale_t = w_scale_t.contiguous()
         return self._cached_weight_int8_t, self._cached_weight_scale_t
 
+    def _mm_int8(
+        self,
+        x_i8: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_i8: torch.Tensor,
+        w_scale: torch.Tensor,
+        *,
+        bias: Optional[torch.Tensor] = None,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Dispatch L2-resident Split-K INT8 on small M (<=256) and fused Triton INT8 GEMM on large M."""
+        M, K = x_i8.shape
+        N = w_i8.shape[0]
+        if x_i8.is_cuda and _get_cc(x_i8.device) >= (8, 0) and K >= 64 and N >= 64 and M >= 16:
+            if M <= 256:
+                return fused_int8_splitk_l2_matmul(
+                    x_i8,
+                    w_i8,
+                    x_scale.reshape(-1),
+                    w_scale,
+                    bias=bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                    out_bhtd=out_bhtd,
+                )
+            if out_bhtd is not None and bias is None and res is None and gate is None:
+                return fused_matmul_bhtd(
+                    x_i8,
+                    w_i8,
+                    x_scale.reshape(-1),
+                    w_scale,
+                    out_bhtd,
+                    is_fp8=False,
+                    out_dtype=out_dtype,
+                )
+            out = fused_int8_matmul(
+                x_i8,
+                w_i8,
+                x_scale.reshape(-1),
+                w_scale,
+                bias=bias,
+                out_dtype=out_dtype,
+                res=res,
+                gate=gate,
+                seq_len=seq_len,
+            )
+            if out_bhtd is not None:
+                B, H, T, D = out_bhtd
+                return out.view(B, T, H, D).transpose(1, 2).contiguous()
+            return out
+        acc = _safe_int_mm(x_i8, w_i8.t())
+        out = fused_int32_dequant_res_gate_epilogue(
+            acc,
+            x_scale.reshape(-1),
+            w_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+            res=res,
+            gate=gate,
+            seq_len=seq_len,
+        )
+        if out_bhtd is not None:
+            B, H, T, D = out_bhtd
+            return out.view(B, T, H, D).transpose(1, 2).contiguous()
+        return out
+
+    def can_fuse_c_attn(self, M: int, H: int) -> bool:
+        """Return True when fused ``c_attn`` + QK-RMSNorm / Sage prep is beneficial and supported."""
+        if self.bias is not None or M <= 256 or self.in_features < 64:
+            return False
+        if self.weight_int8.is_cuda and _get_cc(self.weight_int8.device) < (8, 0):
+            return False
+        if self.out_features % (3 * H) != 0:
+            return False
+        D = self.out_features // (3 * H)
+        return D in (64, 128)
+
+    def forward_c_attn_qk_rmsnorm(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        save_rstd: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Fused ``c_attn`` INT8 GEMM + exact FP32 QK-RMSNorm writing contiguous ``[B, H, T, D]`` Q, K, V."""
+        M = B * T
+        if self.bias is None and q_in.is_cuda and M > 256 and self.in_features >= 64:
+            return fused_c_attn_qk_rmsnorm(
+                q_in,
+                self.weight_int8,
+                s_in,
+                self.weight_scale,
+                q_norm_w,
+                k_norm_w,
+                B,
+                T,
+                H,
+                eps=eps,
+                quant="int8",
+                out_dtype=out_dtype,
+                save_rstd=save_rstd,
+            )
+        from .fast_ops import fused_qkv_qk_rmsnorm
+
+        qkv = self.forward_prequant(q_in, s_in, out_dtype=out_dtype)
+        res = fused_qkv_qk_rmsnorm(qkv, q_norm_w, k_norm_w, H, eps=eps, save_rstd=save_rstd)
+        if save_rstd:
+            return res  # type: ignore[return-value]
+        q, k, v = res
+        return q, k, v, None, None
+
+    def forward_c_attn_sage_prep(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        v_fp8: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Fused ``c_attn`` INT8 GEMM + SageAttention QKV prep (per-64-token INT8 Q/K + FP16/FP8 V)."""
+        assert self.bias is None, "forward_c_attn_sage_prep requires bias=None"
+        return fused_c_attn_sage_prep(
+            q_in,
+            self.weight_int8,
+            s_in,
+            self.weight_scale,
+            q_norm_w,
+            k_norm_w,
+            B,
+            T,
+            H,
+            eps=eps,
+            quant="int8",
+            v_fp8=v_fp8,
+        )
+
+    def forward_fp8_out(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        apply_gelu: bool = False,
+    ) -> torch.Tensor:
+        """INT8 GEMM writing 1-byte ``float8_e4m3fn`` directly (zero BF16 roundtrip on SM 8.9+)."""
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        out_2d = fused_int8_matmul_fp8_out(
+            x_2d,
+            self.weight_int8,
+            s_in.reshape(-1),
+            self.weight_scale,
+            apply_gelu=apply_gelu,
+            bias=self.bias,
+        )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
     def forward_prequant(
         self,
         x_int8: torch.Tensor,
         x_scale: torch.Tensor,
         out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
     ) -> torch.Tensor:
-        """Inference fast-path consuming pre-quantized ``(x_int8, x_scale)`` from fused LN/AdaLN/GELU."""
+        """Fast-path consuming pre-quantized ``(x_int8, x_scale)`` with optional fused residual+gate."""
         orig_shape = x_int8.shape
         x_2d = x_int8.reshape(-1, self.in_features)
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
-        acc = _safe_int_mm(x_2d, self.weight_int8.t())
-        out_2d = fused_int32_dequant_epilogue(
-            acc,
-            x_scale.reshape(-1),
+        out_2d = self._mm_int8(
+            x_2d,
+            x_scale,
+            self.weight_int8,
             self.weight_scale,
             bias=self.bias,
             out_dtype=out_dtype,
+            res=res,
+            gate=gate,
+            seq_len=seq_len,
         )
         return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_prequant(
+        self,
+        dy_int8: torch.Tensor,
+        dy_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Quantized backward ``dX = dY @ W`` consuming pre-quantized ``(dy_int8, dy_scale)``."""
+        orig_shape = dy_int8.shape
+        dy_2d = dy_int8.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        w_i8_t, w_scale_t = self._get_transposed_int8()
+        dx = self._mm_int8(
+            dy_2d,
+            dy_scale,
+            w_i8_t,
+            w_scale_t,
+            bias=None,
+            out_dtype=out_dtype,
+            out_bhtd=out_bhtd,
+        )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
+
+    def backward_prequant_adjoint(
+        self,
+        dy_tilde_int8: torch.Tensor,
+        dy_tilde_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Zero-``W^T`` backward consuming ``dy_tilde = quant(dY * weight_scale)`` directly against ``weight_int8``."""
+        orig_shape = dy_tilde_int8.shape
+        dy_2d = dy_tilde_int8.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        if (
+            dy_2d.is_cuda
+            and _get_cc(dy_2d.device) >= (8, 0)
+            and 16 <= M <= 256
+            and self.out_features >= 64
+            and self.in_features >= 64
+        ):
+            dx = fused_adjoint_int8_splitk_l2_matmul(
+                dy_2d,
+                self.weight_int8,
+                dy_tilde_scale.reshape(-1),
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+            )
+        else:
+            dx = fused_int8_adjoint_matmul(
+                dy_2d,
+                self.weight_int8,
+                dy_tilde_scale.reshape(-1),
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+            )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         if not torch.is_grad_enabled() or (
@@ -279,26 +572,22 @@ class FastInt8W8A8Linear(nn.Module):
             if x_2d.stride(-1) != 1:
                 x_2d = x_2d.contiguous()
             x_i8, x_scale = fused_row_quant_int8(x_2d)
-            acc = _safe_int_mm(x_i8, self.weight_int8.t())
-            out_2d = fused_int32_dequant_epilogue(
-                acc,
-                x_scale,
-                self.weight_scale,
-                bias=self.bias,
-                out_dtype=x.dtype,
-            )
+            out_2d = self._mm_int8(x_i8, x_scale, self.weight_int8, self.weight_scale, bias=self.bias, out_dtype=x.dtype)
             return out_2d.view(*orig_shape[:-1], self.out_features)
         return _Int8W8A8LinearFn.apply(x, self.bias, self)
-
     @classmethod
     def from_module(
         cls,
         module: nn.Module,
         backward_mode: str = "bf16",
+        zero_weight_transpose: bool = False,
     ) -> "FastInt8W8A8Linear":
         """Convert an existing ``nn.Linear``, TorchAO INT8, CompressedTensors INT8, or ``FastInt8W8A8Linear``."""
         if isinstance(module, cls):
             module.backward_mode = backward_mode
+            module.zero_weight_transpose = zero_weight_transpose
+            if zero_weight_transpose:
+                module.invalidate_transpose_cache()
             return module
 
         in_features = int(module.in_features)
@@ -309,6 +598,7 @@ class FastInt8W8A8Linear(nn.Module):
             out_features=out_features,
             bias=bias is not None,
             backward_mode=backward_mode,
+            zero_weight_transpose=zero_weight_transpose,
         )
 
         with torch.no_grad():
@@ -365,12 +655,13 @@ def _quantize_weight_per_channel_int8(w_fp32: torch.Tensor) -> tuple[torch.Tenso
     return q, scale
 
 
-def _quantize_weight_per_channel_fp8(w_fp32: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_weight_per_channel_fp8(
+    w_fp32: torch.Tensor, qmax: float = FP8_E4M3_MAX
+) -> tuple[torch.Tensor, torch.Tensor]:
     amax = w_fp32.abs().amax(dim=1)
-    scale = torch.clamp(amax / FP8_E4M3_MAX, min=FP8_MIN_SCALE).contiguous()
-    q = (w_fp32 / scale.unsqueeze(1)).clamp(-FP8_E4M3_MAX, FP8_E4M3_MAX).to(torch.float8_e4m3fn).contiguous()
+    scale = torch.clamp(amax / qmax, min=FP8_MIN_SCALE).contiguous()
+    q = (w_fp32 / scale.unsqueeze(1)).clamp(-qmax, qmax).to(torch.float8_e4m3fn).contiguous()
     return q, scale
-
 
 class _Fp8W8A8LinearFn(torch.autograd.Function):
     """Autograd function for ``FastFp8W8A8Linear`` supporting exact BF16 or fast FP8 backward."""
@@ -402,17 +693,19 @@ class _Fp8W8A8LinearFn(torch.autograd.Function):
         dx = None
         if ctx.needs_input_grad[0]:
             if module.backward_mode == "fp8":
-                w_fp8_t, w_scale_t = module._get_transposed_fp8()
-                dy_fp8, dy_scale = fused_row_quant_fp8(dy_2d)
-                dx_2d = _scaled_mm_rowwise(
-                    dy_fp8,
-                    w_fp8_t.t(),
-                    scale_a=dy_scale,
-                    scale_b=w_scale_t,
-                    bias=None,
-                    out_dtype=grad_dtype,
-                    use_fast_accum=module.use_fast_accum,
-                )
+                if module.zero_weight_transpose and module.block_size is None:
+                    w_s = (
+                        module.weight_scale
+                        if module.weight_scale.numel() == module.out_features
+                        else module.weight_scale.reshape(1).expand(module.out_features).contiguous()
+                    )
+                    dy_fp8, dy_scale = fused_mul_gate_quant_v3(
+                        dy_2d, None, quant="fp8", w_scale=w_s
+                    )
+                    dx_2d = module.backward_prequant_adjoint(dy_fp8, dy_scale, out_dtype=grad_dtype)
+                else:
+                    dy_fp8, dy_scale = fused_row_quant_fp8(dy_2d)
+                    dx_2d = module.backward_prequant(dy_fp8, dy_scale, out_dtype=grad_dtype)
             else:
                 w_dequant = module.dequantize_weight(dtype=grad_dtype)
                 dx_2d = torch.matmul(dy_2d, w_dequant)
@@ -444,6 +737,8 @@ class FastFp8W8A8Linear(nn.Module):
         block_size: Optional[tuple[int, int]] = None,
         backward_mode: str = "bf16",
         use_fast_accum: bool = True,
+        use_sm89_f16_accum: bool = False,
+        zero_weight_transpose: bool = False,
     ) -> None:
         super().__init__()
         if backward_mode not in ("bf16", "fp8"):
@@ -453,7 +748,8 @@ class FastFp8W8A8Linear(nn.Module):
         self.block_size = tuple(block_size) if block_size is not None else None
         self.backward_mode = backward_mode
         self.use_fast_accum = use_fast_accum
-
+        self.use_sm89_f16_accum = use_sm89_f16_accum
+        self.zero_weight_transpose = zero_weight_transpose
         self.register_buffer(
             "weight_fp8",
             torch.zeros((out_features, in_features), dtype=torch.float8_e4m3fn),
@@ -527,12 +823,396 @@ class FastFp8W8A8Linear(nn.Module):
         ):
             return self._cached_weight_fp8_t, self._cached_weight_scale_t
 
-        with torch.no_grad():
+        with torch.inference_mode(False), torch.no_grad():
             w_t = self.dequantize_weight(dtype=torch.float32).t().contiguous()
-            w_fp8_t, w_scale_t = fused_row_quant_fp8(w_t)
+            qmax = SM89_F16ACC_WEIGHT_MAX if self.use_sm89_f16_accum else FP8_E4M3_MAX
+            w_fp8_t, w_scale_t = _quantize_weight_per_channel_fp8(w_t, qmax=qmax)
             self._cached_weight_fp8_t = w_fp8_t.contiguous()
             self._cached_weight_scale_t = w_scale_t.contiguous()
         return self._cached_weight_fp8_t, self._cached_weight_scale_t
+
+    def _use_f16_acc(self, device: torch.device) -> bool:
+        return bool(self.use_sm89_f16_accum and _is_sm89(device))
+
+    def _mm_fp8_rowwise(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_fp8: torch.Tensor,
+        w_scale: torch.Tensor,
+        *,
+        bias: Optional[torch.Tensor] = None,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        M, K = x_fp8.shape
+        N = w_fp8.shape[0]
+        use_f16 = self._use_f16_acc(x_fp8.device)
+        if x_fp8.is_cuda and M >= 16 and K >= 64 and N >= 64:
+            if M <= 256:
+                return fused_fp8_splitk_l2_matmul(
+                    x_fp8,
+                    w_fp8,
+                    x_scale.reshape(-1),
+                    w_scale,
+                    bias=bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                    out_bhtd=out_bhtd,
+                    use_f16_accum=False,
+                )
+            if use_f16:
+                if out_bhtd is not None and bias is None and res is None and gate is None:
+                    return fused_matmul_bhtd(
+                        x_fp8,
+                        w_fp8,
+                        x_scale.reshape(-1),
+                        w_scale,
+                        out_bhtd,
+                        is_fp8=True,
+                        use_f16_accum=True,
+                        out_dtype=out_dtype,
+                    )
+                out = fused_fp8_matmul(
+                    x_fp8,
+                    w_fp8,
+                    x_scale.reshape(-1),
+                    w_scale,
+                    bias=bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len,
+                    use_f16_accum=True,
+                )
+                if out_bhtd is not None:
+                    B, H, T, D = out_bhtd
+                    return out.view(B, T, H, D).transpose(1, 2).contiguous()
+                return out
+        out = _scaled_mm_rowwise(
+            x_fp8,
+            w_fp8.t(),
+            scale_a=x_scale.reshape(-1),
+            scale_b=w_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+            use_fast_accum=self.use_fast_accum,
+        )
+        if res is not None or gate is not None:
+            out = fused_gate_res_epilogue(
+                out, res=res, gate=gate, seq_len=seq_len, out_dtype=out_dtype
+            )
+        if out_bhtd is not None:
+            B, H, T, D = out_bhtd
+            return out.view(B, T, H, D).transpose(1, 2).contiguous()
+        return out
+
+    def can_fuse_c_attn(self, M: int, H: int) -> bool:
+        """Return True when fused FP8 ``c_attn`` + QK-RMSNorm / Sage prep is beneficial and supported."""
+        if self.block_size is not None or self.bias is not None or M <= 256 or self.in_features < 64:
+            return False
+        if self.out_features % (3 * H) != 0:
+            return False
+        D = self.out_features // (3 * H)
+        return D in (64, 128)
+
+    def forward_c_attn_qk_rmsnorm(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        save_rstd: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """Fused ``c_attn`` FP8 GEMM + exact FP32 QK-RMSNorm writing contiguous ``[B, H, T, D]`` Q, K, V."""
+        assert self.block_size is None, "forward_c_attn_qk_rmsnorm requires per-channel FP8 weights"
+        M = B * T
+        if self.bias is None and q_in.is_cuda and M > 256 and self.in_features >= 64:
+            return fused_c_attn_qk_rmsnorm(
+                q_in,
+                self.weight_fp8,
+                s_in,
+                self.weight_scale,
+                q_norm_w,
+                k_norm_w,
+                B,
+                T,
+                H,
+                eps=eps,
+                quant="fp8",
+                out_dtype=out_dtype,
+                save_rstd=save_rstd,
+                use_f16_accum=self._use_f16_acc(q_in.device),
+            )
+        from .fast_ops import fused_qkv_qk_rmsnorm
+
+        qkv = self.forward_prequant(q_in, s_in, out_dtype=out_dtype)
+        res = fused_qkv_qk_rmsnorm(qkv, q_norm_w, k_norm_w, H, eps=eps, save_rstd=save_rstd)
+        if save_rstd:
+            return res  # type: ignore[return-value]
+        q, k, v = res
+        return q, k, v, None, None
+
+    def forward_c_attn_sage_prep(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        v_fp8: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Fused ``c_attn`` FP8 GEMM + SageAttention QKV prep (per-64-token INT8 Q/K + FP16/FP8 V)."""
+        assert self.block_size is None and self.bias is None, (
+            "forward_c_attn_sage_prep requires per-channel FP8 weights and bias=None"
+        )
+        return fused_c_attn_sage_prep(
+            q_in,
+            self.weight_fp8,
+            s_in,
+            self.weight_scale,
+            q_norm_w,
+            k_norm_w,
+            B,
+            T,
+            H,
+            eps=eps,
+            quant="fp8",
+            v_fp8=v_fp8,
+            use_f16_accum=self._use_f16_acc(q_in.device),
+        )
+
+    def forward_cfc_gelu_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        save_fp8: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Fused FP8 ``c_fc`` GEMM + exact FP32 GELU + group-128 FP8 quant (+ optional 1-byte FP8 ``fc_out``)."""
+        assert self.block_size is None and self.bias is None, (
+            "forward_cfc_gelu_g128 requires per-channel FP8 weights and bias=None"
+        )
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        q_g, s_g, fc_fp8 = fused_cfc_gelu_g128_fp8(
+            x_2d,
+            self.weight_fp8,
+            s_in.reshape(-1),
+            self.weight_scale,
+            save_fp8=save_fp8,
+            use_f16_accum=self._use_f16_acc(x_2d.device),
+        )
+        out_shape = (*orig_shape[:-1], self.out_features)
+        return q_g.view(out_shape), s_g, (fc_fp8.view(out_shape) if fc_fp8 is not None else None)
+
+    def forward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        """Group-128 FP8 GEMM consuming ``s_in_g128 [K//128, M]`` with optional fused res+gate."""
+        assert self.block_size is None, "forward_g128 requires per-channel FP8 weights"
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        out_2d = fused_g128_fp8_matmul(
+            x_2d,
+            self.weight_fp8,
+            s_in_g128,
+            self.weight_scale,
+            out_dtype=out_dtype,
+            bias=self.bias,
+            res=res,
+            gate=gate,
+            seq_len=seq_len if seq_len > 0 else None,
+            use_f16_accum=self._use_f16_acc(x_2d.device),
+        )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_cproj_gelu_bwd_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        fc_out_fp8: torch.Tensor,
+        *,
+        w_scale_next: Optional[torch.Tensor] = None,
+        adjoint: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused ``mlp.c_proj`` backward FP8 GEMM + ``GELU'(fc_out_fp8)`` + group-128 FP8 quant."""
+        assert self.block_size is None, "backward_cproj_gelu_bwd_g128 requires per-channel FP8 weights"
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        if adjoint:
+            b_fp8 = self.weight_fp8
+            b_scale: Optional[torch.Tensor] = None
+        else:
+            b_fp8, b_scale = self._get_transposed_fp8()
+        q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_fp8(
+            dy_2d,
+            b_fp8,
+            s_in.reshape(-1),
+            b_scale,
+            fc_out_fp8,
+            w_scale_next=w_scale_next,
+            adjoint=adjoint,
+            use_f16_accum=self._use_f16_acc(dy_2d.device),
+        )
+        return q_dfc.view(*orig_shape[:-1], self.in_features), s_dfc
+
+    def backward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        adjoint: bool = False,
+    ) -> torch.Tensor:
+        """Group-128 FP8 backward GEMM (either standard cached ``W^T`` or zero-``W^T`` adjoint)."""
+        assert self.block_size is None, "backward_g128 requires per-channel FP8 weights"
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        use_f16 = self._use_f16_acc(dy_2d.device)
+        if adjoint:
+            dx_2d = fused_g128_fp8_adjoint_matmul(
+                dy_2d,
+                self.weight_fp8,
+                s_in_g128,
+                out_dtype=out_dtype,
+                use_f16_accum=use_f16,
+            )
+        else:
+            w_fp8_t, w_scale_t = self._get_transposed_fp8()
+            dx_2d = fused_g128_fp8_matmul(
+                dy_2d,
+                w_fp8_t,
+                s_in_g128,
+                w_scale_t,
+                out_dtype=out_dtype,
+                use_f16_accum=use_f16,
+            )
+        return dx_2d.view(*orig_shape[:-1], self.in_features)
+
+    def forward_prequant(
+        self,
+        x_fp8: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        """Fast-path consuming pre-quantized rowwise ``(x_fp8, x_scale)`` with optional fused res+gate."""
+        assert self.block_size is None, "forward_prequant requires per-channel FP8 weights"
+        orig_shape = x_fp8.shape
+        x_2d = x_fp8.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        out_2d = self._mm_fp8_rowwise(
+            x_2d,
+            x_scale,
+            self.weight_fp8,
+            self.weight_scale,
+            bias=self.bias,
+            out_dtype=out_dtype,
+            res=res,
+            gate=gate,
+            seq_len=seq_len,
+        )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_prequant(
+        self,
+        dy_fp8: torch.Tensor,
+        dy_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Quantized FP8 backward ``dX = dY @ W`` consuming pre-quantized ``(dy_fp8, dy_scale)``."""
+        orig_shape = dy_fp8.shape
+        dy_2d = dy_fp8.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        w_fp8_t, w_scale_t = self._get_transposed_fp8()
+        dx = self._mm_fp8_rowwise(
+            dy_2d,
+            dy_scale,
+            w_fp8_t,
+            w_scale_t,
+            bias=None,
+            out_dtype=out_dtype,
+            out_bhtd=out_bhtd,
+        )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
+
+    def backward_prequant_adjoint(
+        self,
+        dy_tilde_fp8: torch.Tensor,
+        dy_tilde_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Zero-``W^T`` FP8 backward consuming ``dy_tilde = quant(dY * weight_scale)`` directly against ``weight_fp8``."""
+        assert self.block_size is None, "backward_prequant_adjoint requires per-channel FP8 weights"
+        orig_shape = dy_tilde_fp8.shape
+        dy_2d = dy_tilde_fp8.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        use_f16 = self._use_f16_acc(dy_2d.device)
+        if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
+            dx = fused_adjoint_fp8_splitk_l2_matmul(
+                dy_2d,
+                self.weight_fp8,
+                dy_tilde_scale.reshape(-1),
+                out_dtype=out_dtype,
+                use_f16_accum=False,
+                out_bhtd=out_bhtd,
+            )
+        else:
+            dx = fused_fp8_adjoint_matmul(
+                dy_2d,
+                self.weight_fp8,
+                dy_tilde_scale.reshape(-1),
+                out_dtype=out_dtype,
+                use_f16_accum=use_f16,
+                out_bhtd=out_bhtd,
+            )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
 
     def _forward_2d(self, x_2d: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
         if x_2d.stride(-1) != 1:
@@ -540,6 +1220,15 @@ class FastFp8W8A8Linear(nn.Module):
 
         if self.block_size is not None and self.block_size == (128, 128):
             x_fp8, x_scale = fused_block128_quant_fp8(x_2d, block_k=128)
+            if self.use_sm89_f16_accum and _is_sm89(x_2d.device):
+                return fused_block128_fp8_f16acc_matmul(
+                    x_fp8,
+                    x_scale,
+                    self.weight_fp8,
+                    self.weight_scale,
+                    bias=self.bias,
+                    out_dtype=out_dtype,
+                )
             return w8a8_block128_fp8_matmul(
                 x_fp8,
                 x_scale,
@@ -555,14 +1244,13 @@ class FastFp8W8A8Linear(nn.Module):
             return F.linear(x_2d.to(out_dtype), w_dq, self.bias.to(out_dtype) if self.bias is not None else None)
 
         x_fp8, x_scale = fused_row_quant_fp8(x_2d)
-        return _scaled_mm_rowwise(
+        return self._mm_fp8_rowwise(
             x_fp8,
-            self.weight_fp8.t(),
-            scale_a=x_scale,
-            scale_b=self.weight_scale,
+            x_scale,
+            self.weight_fp8,
+            self.weight_scale,
             bias=self.bias,
             out_dtype=out_dtype,
-            use_fast_accum=self.use_fast_accum,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
@@ -573,7 +1261,6 @@ class FastFp8W8A8Linear(nn.Module):
             out_2d = self._forward_2d(x.reshape(-1, self.in_features), out_dtype=x.dtype)
             return out_2d.view(*orig_shape[:-1], self.out_features)
         return _Fp8W8A8LinearFn.apply(x, self.bias, self)
-
     @classmethod
     def from_module(
         cls,
@@ -581,13 +1268,17 @@ class FastFp8W8A8Linear(nn.Module):
         backward_mode: str = "bf16",
         use_fast_accum: bool = True,
         repack_per_channel: bool = False,
+        use_sm89_f16_accum: bool = False,
+        zero_weight_transpose: bool = False,
     ) -> "FastFp8W8A8Linear":
         """Convert ``FP8Linear`` (FineGrainedFP8), TorchAO ``Float8Tensor``, CompressedTensors FP8, or ``nn.Linear``."""
         if isinstance(module, cls):
             module.backward_mode = backward_mode
             module.use_fast_accum = use_fast_accum
+            module.zero_weight_transpose = zero_weight_transpose
+            if zero_weight_transpose:
+                module.invalidate_transpose_cache()
             return module
-
         in_features = int(module.in_features)
         out_features = int(module.out_features)
         bias = getattr(module, "bias", None)
@@ -603,49 +1294,55 @@ class FastFp8W8A8Linear(nn.Module):
                 if mod_block is not None:
                     mod_block = (int(mod_block[0]), int(mod_block[1]))
 
+                qmax = SM89_F16ACC_WEIGHT_MAX if use_sm89_f16_accum else FP8_E4M3_MAX
                 if mod_block is not None and raw_scale is not None and raw_scale.ndim == 2:
                     if repack_per_channel:
                         w_fp32 = fp8_dequantize_block_128(
                             w.detach(), raw_scale.detach().float(), block_size=mod_block, out_dtype=torch.float32
                         )
-                        q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32)
+                        q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32, qmax=qmax)
                         block_size = None
                     else:
-                        q_w = w.detach().contiguous()
-                        s_w = raw_scale.detach().to(torch.float32).contiguous()
+                        if use_sm89_f16_accum:
+                            shift = FP8_E4M3_MAX / SM89_F16ACC_WEIGHT_MAX
+                            q_w = (w.detach().float() / shift).to(torch.float8_e4m3fn).contiguous()
+                            s_w = (raw_scale.detach().to(torch.float32) * shift).contiguous()
+                        else:
+                            q_w = w.detach().contiguous()
+                            s_w = raw_scale.detach().to(torch.float32).contiguous()
                         block_size = mod_block
                 else:
-                    q_w = w.detach().contiguous()
-                    if raw_scale is None:
-                        s_w = torch.ones((out_features,), device=q_w.device, dtype=torch.float32)
+                    if use_sm89_f16_accum:
+                        shift = FP8_E4M3_MAX / SM89_F16ACC_WEIGHT_MAX
+                        q_w = (w.detach().float() / shift).to(torch.float8_e4m3fn).contiguous()
+                        if raw_scale is None:
+                            s_w = torch.full((out_features,), shift, device=q_w.device, dtype=torch.float32)
+                        else:
+                            s_w = raw_scale.detach().to(device=q_w.device, dtype=torch.float32).reshape(-1) * shift
+                            if s_w.numel() == 1:
+                                s_w = s_w.expand(out_features).contiguous()
                     else:
-                        s_w = raw_scale.detach().to(device=q_w.device, dtype=torch.float32).reshape(-1)
-                        if s_w.numel() == 1:
-                            s_w = s_w.expand(out_features).contiguous()
+                        q_w = w.detach().contiguous()
+                        if raw_scale is None:
+                            s_w = torch.ones((out_features,), device=q_w.device, dtype=torch.float32)
+                        else:
+                            s_w = raw_scale.detach().to(device=q_w.device, dtype=torch.float32).reshape(-1)
+                            if s_w.numel() == 1:
+                                s_w = s_w.expand(out_features).contiguous()
                     block_size = None
 
             # Case 2: TorchAO Float8Tensor (qdata + scale)
             elif hasattr(w, "qdata") and hasattr(w, "scale") and w.qdata.dtype == torch.float8_e4m3fn:
-                q_w = w.qdata.detach().contiguous()
-                s_w = w.scale.detach().to(torch.float32)
-                if s_w.ndim == 2 and s_w.shape[0] == out_features and s_w.shape[1] == 1:
-                    s_w = s_w.reshape(out_features).contiguous()
-                    block_size = None
-                elif s_w.numel() == 1:
-                    s_w = s_w.reshape(1).expand(out_features).contiguous()
-                    block_size = None
-                elif s_w.ndim == 1 and s_w.shape[0] == out_features:
-                    s_w = s_w.contiguous()
-                    block_size = None
-                else:
-                    w_fp32 = w.dequantize().float()
-                    q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32)
-                    block_size = None
+                qmax = SM89_F16ACC_WEIGHT_MAX if use_sm89_f16_accum else FP8_E4M3_MAX
+                w_fp32 = w.dequantize().float()
+                q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32, qmax=qmax)
+                block_size = None
 
             # Case 3: Plain float/bf16/fp16 nn.Linear
             else:
+                qmax = SM89_F16ACC_WEIGHT_MAX if use_sm89_f16_accum else FP8_E4M3_MAX
                 w_fp32 = w.dequantize().float() if hasattr(w, "dequantize") else w.detach().float()
-                q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32)
+                q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32, qmax=qmax)
                 block_size = None
 
             layer = cls(
@@ -655,6 +1352,8 @@ class FastFp8W8A8Linear(nn.Module):
                 block_size=block_size,
                 backward_mode=backward_mode,
                 use_fast_accum=use_fast_accum,
+                use_sm89_f16_accum=use_sm89_f16_accum,
+                zero_weight_transpose=zero_weight_transpose,
             )
             layer.weight_fp8 = q_w
             layer.weight_scale = s_w
@@ -669,3 +1368,880 @@ class FastFp8W8A8Linear(nn.Module):
             f"bias={self.bias is not None}, block_size={self.block_size}, "
             f"backward_mode={self.backward_mode!r}, use_fast_accum={self.use_fast_accum}"
         )
+
+
+class _W4A8LinearFn(torch.autograd.Function):
+    """Autograd function for ``FastW4A8Linear`` supporting exact BF16, INT8, or W4A8 backward."""
+
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, bias: Optional[torch.Tensor], module: "FastW4A8Linear") -> torch.Tensor:
+        orig_shape = x.shape
+        x_2d = x.reshape(-1, module.in_features)
+        if x_2d.stride(-1) != 1:
+            x_2d = x_2d.contiguous()
+        x_i8, x_scale = fused_row_quant_int8(x_2d)
+        out_2d = module._mm_w4(x_i8, x_scale, module.weight_packed, module.weight_scale, bias=bias, out_dtype=x.dtype)
+        ctx.module = module
+        ctx.orig_shape = orig_shape
+        ctx.has_bias = bias is not None
+        ctx.bias_dtype = bias.dtype if bias is not None else None
+        return out_2d.view(*orig_shape[:-1], module.out_features)
+
+    @staticmethod
+    def backward(ctx, grad_output: torch.Tensor):
+        module: FastW4A8Linear = ctx.module
+        orig_shape = ctx.orig_shape
+        grad_dtype = grad_output.dtype
+        dy_2d = grad_output.reshape(-1, module.out_features)
+        if dy_2d.stride(-1) != 1:
+            dy_2d = dy_2d.contiguous()
+
+        dx = None
+        if ctx.needs_input_grad[0]:
+            if module.backward_mode in ("w4a8", "int8"):
+                dy_i8, dy_scale = fused_row_quant_int8(dy_2d)
+                dx_2d = module.backward_prequant(dy_i8, dy_scale, out_dtype=grad_dtype)
+            else:
+                w_dq = module.dequantize_weight(dtype=grad_dtype)
+                dx_2d = torch.matmul(dy_2d, w_dq)
+            dx = dx_2d.view(orig_shape)
+
+        dbias = None
+        if ctx.has_bias and ctx.needs_input_grad[1]:
+            dbias = dy_2d.sum(dim=0).to(ctx.bias_dtype)
+        return dx, dbias, None
+
+
+class FastW4A8Linear(nn.Module):
+    """Packed INT4 (group-128 or v3/v4 signed group-64/128) or native NVFP4 x dynamic INT8 Linear."""
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        bias: bool = False,
+        backward_mode: str = "bf16",
+        group_size: int = 128,
+        signed_packing: bool = False,
+        low_memory: bool = False,
+        is_nvfp4: bool = False,
+    ) -> None:
+        super().__init__()
+        if backward_mode not in ("bf16", "int8", "w4a8"):
+            raise ValueError(f"Unsupported backward_mode {backward_mode!r}; expected 'bf16', 'int8', or 'w4a8'")
+        if not is_nvfp4 and group_size not in (64, 128):
+            raise ValueError(f"FastW4A8Linear requires group_size in (64, 128), got {group_size}")
+        if is_nvfp4:
+            if in_features % 16 != 0:
+                raise ValueError(f"NVFP4 FastW4A8Linear requires in_features % 16 == 0, got {in_features}")
+        elif in_features % 128 != 0:
+            raise ValueError(f"FastW4A8Linear requires in_features % 128 == 0, got {in_features}")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.backward_mode = backward_mode
+        self.group_size = 16 if is_nvfp4 else group_size
+        self.signed_packing = False if is_nvfp4 else (signed_packing or (group_size == 64))
+        self.low_memory = bool(low_memory)
+        self._is_nvfp4 = bool(is_nvfp4)
+
+        if self._is_nvfp4:
+            self.register_buffer("weight_packed", torch.zeros((out_features, in_features // 2), dtype=torch.uint8))
+            self.register_buffer(
+                "weight_scale", torch.ones((out_features, in_features // 16), dtype=torch.float8_e4m3fn)
+            )
+            self.register_buffer("weight_global_scale", torch.ones((1,), dtype=torch.float32))
+        else:
+            if self.signed_packing:
+                self.register_buffer("weight_packed", torch.zeros((out_features, in_features // 2), dtype=torch.int8))
+            else:
+                self.register_buffer(
+                    "weight_packed", torch.full((out_features, in_features // 2), 0x88, dtype=torch.uint8)
+                )
+            self.register_buffer(
+                "weight_scale", torch.ones((out_features, in_features // self.group_size), dtype=torch.float32)
+            )
+            self.register_buffer("weight_global_scale", None)
+
+        if bias:
+            self.bias = nn.Parameter(torch.zeros((out_features,), dtype=torch.bfloat16))
+        else:
+            self.register_parameter("bias", None)
+
+        self._weight_scale_gn: Optional[torch.Tensor] = None
+        self._cached_row_scale: Optional[torch.Tensor] = None
+        self._cached_col_scale: Optional[torch.Tensor] = None
+        self._cached_w_t_packed: Optional[torch.Tensor] = None
+        self._cached_w_t_scale: Optional[torch.Tensor] = None
+        self._cached_w_t_scale_gn: Optional[torch.Tensor] = None
+        self._cached_w_t_i8: Optional[torch.Tensor] = None
+        self._cached_w_t_i8_scale: Optional[torch.Tensor] = None
+
+    def _get_weight_scale_gn(self) -> torch.Tensor:
+        """Lazily cache coalesced ``[num_g, N]`` weight scales (~1.5 MB total across 3B)."""
+        if self._weight_scale_gn is None or self._weight_scale_gn.device != self.weight_scale.device:
+            with torch.inference_mode(False), torch.no_grad():
+                self._weight_scale_gn = self.weight_scale.t().contiguous()
+        return self._weight_scale_gn
+
+    def _get_cached_row_scale(self) -> torch.Tensor:
+        """Lazily cache frozen per-row INT8 unpack scale ``[N]`` FP32 once on device."""
+        if self._cached_row_scale is not None and self._cached_row_scale.device == self.weight_packed.device:
+            return self._cached_row_scale
+        with torch.inference_mode(False), torch.no_grad():
+            ws_max = self.weight_scale.float().abs().amax(dim=1)
+            if self._is_nvfp4:
+                if self.weight_global_scale is not None:
+                    ws_max = ws_max / self.weight_global_scale.float().reshape(1)
+                sc = (ws_max * (6.0 / INT8_QMAX)).clamp(min=INT8_MIN_SCALE).contiguous()
+            else:
+                sc = (ws_max * (8.0 / INT8_QMAX)).clamp(min=INT8_MIN_SCALE).contiguous()
+            self._cached_row_scale = sc
+        return self._cached_row_scale
+
+    def _get_cached_col_scale(self) -> torch.Tensor:
+        """Lazily cache exact frozen per-column INT8 unpack scale ``[K]`` FP32 once on device."""
+        if self._cached_col_scale is not None and self._cached_col_scale.device == self.weight_packed.device:
+            return self._cached_col_scale
+        with torch.inference_mode(False), torch.no_grad():
+            if self._is_nvfp4:
+                sc = compute_nvfp4_col_scale(self.weight_packed, self.weight_scale, self.weight_global_scale)
+            else:
+                sc = compute_w4_signed_col_scale(self.weight_packed, self.weight_scale, group_size=self.group_size)
+            self._cached_col_scale = sc
+        return self._cached_col_scale
+
+    def _uses_onthefly_bwd(self, M: int) -> bool:
+        """Return True when backward unpacks transposed W4->INT8 into the shared 38 MB scratch buffer."""
+        if self._is_nvfp4:
+            return True
+        if not self.signed_packing:
+            return False
+        return (M > 256) or self.low_memory
+
+    def _unpack_to_int8_scratch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        row_scale = self._get_cached_row_scale()
+        if self._is_nvfp4:
+            return unpack_nvfp4_to_int8(
+                self.weight_packed, self.weight_scale, self.weight_global_scale, row_scale=row_scale
+            )
+        return unpack_w4_signed_to_int8(
+            self.weight_packed, self.weight_scale, group_size=self.group_size, row_scale=row_scale
+        )
+
+    def _unpack_to_int8_transposed_scratch(self) -> tuple[torch.Tensor, torch.Tensor]:
+        col_scale = self._get_cached_col_scale()
+        if self._is_nvfp4:
+            return unpack_nvfp4_to_int8_transposed(
+                self.weight_packed, self.weight_scale, self.weight_global_scale, col_scale=col_scale
+            )
+        return unpack_w4_signed_to_int8_transposed(
+            self.weight_packed, self.weight_scale, group_size=self.group_size, col_scale=col_scale
+        )
+
+    def can_fuse_c_attn(self, M: int, H: int) -> bool:
+        """Return True when on-the-fly W4->INT8 unpack + fused ``c_attn`` kernel is supported."""
+        if self.bias is not None or M <= 256 or self.in_features < 64:
+            return False
+        if not (self._is_nvfp4 or self.signed_packing):
+            return False
+        if self.weight_packed.is_cuda and _get_cc(self.weight_packed.device) < (8, 0):
+            return False
+        if self.out_features % (3 * H) != 0:
+            return False
+        D = self.out_features // (3 * H)
+        return D in (64, 128)
+
+    def forward_c_attn_qk_rmsnorm(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        save_rstd: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
+        """On-the-fly W4->INT8 scratch unpack + fused ``c_attn`` QK-RMSNorm (zero ``qkv`` HBM)."""
+        M = B * T
+        if self.can_fuse_c_attn(M, H) and q_in.is_cuda:
+            w_i8, w_sc = self._unpack_to_int8_scratch()
+            return fused_c_attn_qk_rmsnorm(
+                q_in,
+                w_i8,
+                s_in,
+                w_sc,
+                q_norm_w,
+                k_norm_w,
+                B,
+                T,
+                H,
+                eps=eps,
+                quant="int8",
+                out_dtype=out_dtype,
+                save_rstd=save_rstd,
+            )
+        from .fast_ops import fused_qkv_qk_rmsnorm
+
+        qkv = self.forward_prequant(q_in, s_in, out_dtype=out_dtype)
+        res = fused_qkv_qk_rmsnorm(qkv, q_norm_w, k_norm_w, H, eps=eps, save_rstd=save_rstd)
+        if save_rstd:
+            return res  # type: ignore[return-value]
+        q, k, v = res
+        return q, k, v, None, None
+
+    def forward_c_attn_sage_prep(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        q_norm_w: torch.Tensor,
+        k_norm_w: torch.Tensor,
+        B: int,
+        T: int,
+        H: int,
+        eps: float = 1e-6,
+        *,
+        v_fp8: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """On-the-fly W4->INT8 scratch unpack + fused ``c_attn`` SageAttention prep."""
+        assert self.bias is None and (self._is_nvfp4 or self.signed_packing)
+        w_i8, w_sc = self._unpack_to_int8_scratch()
+        return fused_c_attn_sage_prep(
+            q_in,
+            w_i8,
+            s_in,
+            w_sc,
+            q_norm_w,
+            k_norm_w,
+            B,
+            T,
+            H,
+            eps=eps,
+            quant="int8",
+            v_fp8=v_fp8,
+        )
+
+    def forward_fp8_out(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        apply_gelu: bool = False,
+    ) -> torch.Tensor:
+        """On-the-fly W4->INT8 scratch unpack + INT8 GEMM writing 1-byte ``float8_e4m3fn`` directly."""
+        assert self._is_nvfp4 or self.signed_packing
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        w_i8, w_sc = self._unpack_to_int8_scratch()
+        out_2d = fused_int8_matmul_fp8_out(
+            x_2d,
+            w_i8,
+            s_in.reshape(-1),
+            w_sc,
+            apply_gelu=apply_gelu,
+            bias=self.bias,
+        )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def _mm_w4(
+        self,
+        x_i8: torch.Tensor,
+        x_scale: torch.Tensor,
+        w_packed: torch.Tensor,
+        w_scale: torch.Tensor,
+        *,
+        bias: Optional[torch.Tensor] = None,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        M, K = x_i8.shape
+        N = w_packed.shape[0]
+        if self._is_nvfp4 and w_packed is self.weight_packed:
+            if (
+                x_i8.is_cuda
+                and 16 <= M <= 256
+                and K >= 64
+                and (K % 64 == 0)
+                and N >= 64
+            ):
+                return fused_nvfp4_fp8_splitk_l2_matmul(
+                    x_i8,
+                    self.weight_packed,
+                    x_scale.reshape(-1),
+                    self._get_weight_scale_gn(),
+                    self.weight_global_scale,
+                    adjoint=False,
+                    bias=bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                )
+            w_i8, w_sc = self._unpack_to_int8_scratch()
+            if x_i8.is_cuda and _get_cc(x_i8.device) < (8, 0):
+                acc = _safe_int_mm(x_i8, w_i8.t())
+                return fused_int32_dequant_res_gate_epilogue(
+                    acc, x_scale.reshape(-1), w_sc, bias=bias, out_dtype=out_dtype,
+                    res=res, gate=gate, seq_len=seq_len,
+                )
+            if x_i8.is_cuda and 16 <= M <= 256 and K >= 64 and N >= 64:
+                return fused_int8_splitk_l2_matmul(
+                    x_i8,
+                    w_i8,
+                    x_scale.reshape(-1),
+                    w_sc,
+                    bias=bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                )
+            return fused_int8_matmul(
+                x_i8,
+                w_i8,
+                x_scale.reshape(-1),
+                w_sc,
+                bias=bias,
+                out_dtype=out_dtype,
+                res=res,
+                gate=gate,
+                seq_len=seq_len,
+            )
+        if self.signed_packing:
+            if w_packed is self.weight_packed and x_i8.is_cuda and K % 128 == 0:
+                if _get_cc(x_i8.device) < (8, 0):
+                    w_i8, w_sc = self._unpack_to_int8_scratch()
+                    acc = _safe_int_mm(x_i8, w_i8.t())
+                    return fused_int32_dequant_res_gate_epilogue(
+                        acc, x_scale.reshape(-1), w_sc, bias=bias, out_dtype=out_dtype,
+                        res=res, gate=gate, seq_len=seq_len,
+                    )
+                if M > 256 and K >= 128 and N >= 64:
+                    w_i8, w_sc = self._unpack_to_int8_scratch()
+                    return fused_int8_matmul(
+                        x_i8,
+                        w_i8,
+                        x_scale.reshape(-1),
+                        w_sc,
+                        bias=bias,
+                        out_dtype=out_dtype,
+                        res=res,
+                        gate=gate,
+                        seq_len=seq_len,
+                    )
+                if 16 <= M <= 256 and K >= 128 and N >= 32:
+                    return fused_w4a8_coalesced_splitk_l2_matmul(
+                        x_i8,
+                        self.weight_packed,
+                        x_scale.reshape(-1),
+                        self._get_weight_scale_gn(),
+                        group_size=self.group_size,
+                        bias=bias,
+                        out_dtype=out_dtype,
+                        res=res,
+                        gate=gate,
+                        seq_len=seq_len if seq_len > 0 else None,
+                    )
+            return fused_w4a8_signed_matmul(
+                x_i8,
+                w_packed,
+                x_scale.reshape(-1),
+                w_scale,
+                bias=bias,
+                out_dtype=out_dtype,
+                group_size=self.group_size,
+                res=res,
+                gate=gate,
+                seq_len=seq_len,
+            )
+        return fused_w4a8_int4_g128_matmul(
+            x_i8,
+            w_packed,
+            x_scale.reshape(-1),
+            w_scale,
+            bias=bias,
+            out_dtype=out_dtype,
+            res=res,
+            gate=gate,
+            seq_len=seq_len,
+        )
+
+    def _apply(self, fn):
+        prev_device = self.weight_packed.device
+        for key, buf in self._buffers.items():
+            if buf is None:
+                continue
+            orig_dtype = buf.dtype
+            new_buf = fn(buf)
+            if new_buf.dtype != orig_dtype:
+                new_buf = buf.to(device=new_buf.device, dtype=orig_dtype)
+            self._buffers[key] = new_buf
+        for key, param in self._parameters.items():
+            if param is not None:
+                with torch.no_grad():
+                    param_applied = fn(param)
+                if param_applied is not param:
+                    self._parameters[key] = nn.Parameter(param_applied, requires_grad=param.requires_grad)
+        if self.weight_packed.device != prev_device:
+            self.invalidate_transpose_cache()
+        return self
+
+    def invalidate_transpose_cache(self) -> None:
+        self._weight_scale_gn = None
+        self._cached_row_scale = None
+        self._cached_col_scale = None
+        self._cached_w_t_packed = None
+        self._cached_w_t_scale = None
+        self._cached_w_t_scale_gn = None
+        self._cached_w_t_i8 = None
+        self._cached_w_t_i8_scale = None
+
+    def dequantize_weight(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
+        if self._is_nvfp4:
+            return _ref_dequant_nvfp4(self.weight_packed, self.weight_scale, self.weight_global_scale).to(dtype)
+        if self.signed_packing:
+            return unpack_int4_signed_for_w4a8(
+                self.weight_packed, self.weight_scale, group_size=self.group_size, out_dtype=dtype
+            )
+        return unpack_int4_g128_for_w4a8(self.weight_packed, self.weight_scale, out_dtype=dtype)
+
+    def _get_transposed_w4(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._cached_w_t_packed is not None
+            and self._cached_w_t_scale is not None
+            and self._cached_w_t_packed.device == self.weight_packed.device
+        ):
+            return self._cached_w_t_packed, self._cached_w_t_scale
+        with torch.inference_mode(False), torch.no_grad():
+            w_t = self.dequantize_weight(dtype=torch.float32).t().contiguous()
+            if self._is_nvfp4:
+                p_t, s_t = pack_int4_signed_for_w4a8(w_t, group_size=128)
+            elif self.signed_packing:
+                p_t, s_t = pack_int4_signed_for_w4a8(w_t, group_size=self.group_size)
+            else:
+                p_t, s_t = pack_int4_g128_for_w4a8(w_t)
+            self._cached_w_t_packed = p_t
+            self._cached_w_t_scale = s_t
+            self._cached_w_t_scale_gn = s_t.t().contiguous()
+        return self._cached_w_t_packed, self._cached_w_t_scale
+
+    def _get_transposed_w4_scale_gn(self) -> torch.Tensor:
+        self._get_transposed_w4()
+        assert self._cached_w_t_scale_gn is not None
+        return self._cached_w_t_scale_gn
+
+    def _get_transposed_int8(self) -> tuple[torch.Tensor, torch.Tensor]:
+        if (
+            self._cached_w_t_i8 is not None
+            and self._cached_w_t_i8_scale is not None
+            and self._cached_w_t_i8.device == self.weight_packed.device
+        ):
+            return self._cached_w_t_i8, self._cached_w_t_i8_scale
+        with torch.inference_mode(False), torch.no_grad():
+            w_t = self.dequantize_weight(dtype=torch.float32).t().contiguous()
+            q_t, s_t = fused_row_quant_int8(w_t)
+            self._cached_w_t_i8 = q_t.contiguous()
+            self._cached_w_t_i8_scale = s_t.contiguous()
+        return self._cached_w_t_i8, self._cached_w_t_i8_scale
+
+    def forward_prequant(
+        self,
+        x_int8: torch.Tensor,
+        x_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        orig_shape = x_int8.shape
+        x_2d = x_int8.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        out_2d = self._mm_w4(
+            x_2d,
+            x_scale,
+            self.weight_packed,
+            self.weight_scale,
+            bias=self.bias,
+            out_dtype=out_dtype,
+            res=res,
+            gate=gate,
+            seq_len=seq_len,
+        )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_prequant(
+        self,
+        dy_int8: torch.Tensor,
+        dy_scale: torch.Tensor,
+        out_dtype: torch.dtype = torch.bfloat16,
+        *,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        orig_shape = dy_int8.shape
+        dy_2d = dy_int8.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+
+        if self._is_nvfp4 and (
+            dy_2d.is_cuda
+            and 16 <= M <= 256
+            and self.out_features >= 64
+            and (self.out_features % 64 == 0)
+            and self.in_features >= 64
+            and (self.in_features % 16 == 0)
+        ):
+            if (not self.low_memory) and (self.out_features % 128 == 0) and _get_cc(dy_2d.device) >= (8, 0):
+                p_t, _ = self._get_transposed_w4()
+                s_t_gn = self._get_transposed_w4_scale_gn()
+                dx = fused_w4a8_coalesced_splitk_l2_matmul(
+                    dy_2d,
+                    p_t,
+                    dy_scale.reshape(-1),
+                    s_t_gn,
+                    group_size=128,
+                    out_dtype=out_dtype,
+                    out_bhtd=out_bhtd,
+                )
+                return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+            dx = fused_nvfp4_fp8_splitk_l2_matmul(
+                dy_2d,
+                self.weight_packed,
+                dy_scale.reshape(-1),
+                self.weight_scale,
+                self.weight_global_scale,
+                adjoint=True,
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+            )
+            return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+
+        if self._uses_onthefly_bwd(M):
+            w_t_i8, w_t_sc = self._unpack_to_int8_transposed_scratch()
+            if dy_2d.is_cuda and _get_cc(dy_2d.device) < (8, 0):
+                acc = _safe_int_mm(dy_2d, w_t_i8.t())
+                dx_2d = fused_int32_dequant_epilogue(acc, dy_scale.reshape(-1), w_t_sc, bias=None, out_dtype=out_dtype)
+                if out_bhtd is not None:
+                    B, H, T, D = out_bhtd
+                    return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
+                return dx_2d.view(*orig_shape[:-1], self.in_features)
+            if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
+                dx = fused_int8_splitk_l2_matmul(
+                    dy_2d,
+                    w_t_i8,
+                    dy_scale.reshape(-1),
+                    w_t_sc,
+                    out_dtype=out_dtype,
+                    out_bhtd=out_bhtd,
+                )
+                return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+            if out_bhtd is not None and dy_2d.is_cuda and M > 256 and self.out_features >= 64 and self.in_features >= 64:
+                return fused_matmul_bhtd(
+                    dy_2d, w_t_i8, dy_scale.reshape(-1), w_t_sc, out_bhtd, is_fp8=False, out_dtype=out_dtype
+                )
+            dx_2d = fused_int8_matmul(dy_2d, w_t_i8, dy_scale.reshape(-1), w_t_sc, bias=None, out_dtype=out_dtype)
+            if out_bhtd is not None:
+                B, H, T, D = out_bhtd
+                return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
+            return dx_2d.view(*orig_shape[:-1], self.in_features)
+
+        if self.backward_mode == "int8" or self.out_features % 128 != 0 or (dy_2d.is_cuda and _get_cc(dy_2d.device) < (8, 0)):
+            w_i8_t, w_s_t = self._get_transposed_int8()
+            if dy_2d.is_cuda and _get_cc(dy_2d.device) < (8, 0):
+                acc = _safe_int_mm(dy_2d, w_i8_t.t())
+                dx_2d = fused_int32_dequant_epilogue(acc, dy_scale.reshape(-1), w_s_t, bias=None, out_dtype=out_dtype)
+                if out_bhtd is not None:
+                    B, H, T, D = out_bhtd
+                    return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
+                return dx_2d.view(*orig_shape[:-1], self.in_features)
+            if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
+                dx = fused_int8_splitk_l2_matmul(
+                    dy_2d,
+                    w_i8_t,
+                    dy_scale.reshape(-1),
+                    w_s_t,
+                    out_dtype=out_dtype,
+                    out_bhtd=out_bhtd,
+                )
+                return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+            if out_bhtd is not None and dy_2d.is_cuda and M > 256 and self.out_features >= 64 and self.in_features >= 64:
+                return fused_matmul_bhtd(
+                    dy_2d, w_i8_t, dy_scale.reshape(-1), w_s_t, out_bhtd, is_fp8=False, out_dtype=out_dtype
+                )
+            dx_2d = fused_int8_matmul(dy_2d, w_i8_t, dy_scale.reshape(-1), w_s_t, bias=None, out_dtype=out_dtype)
+        else:
+            p_t, s_t = self._get_transposed_w4()
+            if (
+                self.signed_packing
+                and dy_2d.is_cuda
+                and 16 <= M <= 256
+                and self.out_features >= 128
+                and self.in_features >= 32
+            ):
+                s_t_gn = self._get_transposed_w4_scale_gn()
+                dx = fused_w4a8_coalesced_splitk_l2_matmul(
+                    dy_2d,
+                    p_t,
+                    dy_scale.reshape(-1),
+                    s_t_gn,
+                    group_size=self.group_size,
+                    out_dtype=out_dtype,
+                    out_bhtd=out_bhtd,
+                )
+                return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+            dx_2d = self._mm_w4(dy_2d, dy_scale, p_t, s_t, bias=None, out_dtype=out_dtype)
+        if out_bhtd is not None:
+            B, H, T, D = out_bhtd
+            return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
+        return dx_2d.view(*orig_shape[:-1], self.in_features)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if not torch.is_grad_enabled() or (
+            not x.requires_grad and (self.bias is None or not self.bias.requires_grad)
+        ):
+            orig_shape = x.shape
+            x_2d = x.reshape(-1, self.in_features)
+            if x_2d.stride(-1) != 1:
+                x_2d = x_2d.contiguous()
+            x_i8, x_scale = fused_row_quant_int8(x_2d)
+            return self.forward_prequant(x_i8, x_scale, out_dtype=x.dtype).view(*orig_shape[:-1], self.out_features)
+        return _W4A8LinearFn.apply(x, self.bias, self)
+
+    @classmethod
+    def from_nvfp4(
+        cls,
+        weight_packed: torch.Tensor,
+        weight_scale: torch.Tensor,
+        weight_global_scale: Optional[torch.Tensor | float] = None,
+        bias: Optional[torch.Tensor] = None,
+        backward_mode: str = "bf16",
+        low_memory: bool = False,
+    ) -> "FastW4A8Linear":
+        """Construct a native NVFP4 ``FastW4A8Linear`` (zero duplicate weight VRAM, on-the-fly INT8 unpack)."""
+        out_features, half_k = weight_packed.shape
+        in_features = half_k * 2
+        layer = cls(
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias is not None,
+            backward_mode=backward_mode,
+            low_memory=low_memory,
+            is_nvfp4=True,
+        )
+        with torch.no_grad():
+            layer.weight_packed = weight_packed.detach().view(torch.uint8).contiguous()
+            layer.weight_scale = weight_scale.detach().to(torch.float8_e4m3fn).contiguous()
+            if weight_global_scale is None:
+                layer.weight_global_scale = None
+            elif isinstance(weight_global_scale, torch.Tensor):
+                layer.weight_global_scale = weight_global_scale.detach().to(
+                    device=layer.weight_packed.device, dtype=torch.float32
+                ).reshape(1).contiguous()
+            else:
+                layer.weight_global_scale = torch.tensor(
+                    [float(weight_global_scale)], device=layer.weight_packed.device, dtype=torch.float32
+                )
+            if bias is not None and layer.bias is not None:
+                layer.bias.data = bias.detach().clone()
+        return layer
+
+    @classmethod
+    def from_module(
+        cls,
+        module: nn.Module,
+        backward_mode: str = "bf16",
+        *,
+        group_size: int = 128,
+        signed_packing: bool = False,
+        low_memory: bool = False,
+    ) -> "FastW4A8Linear":
+        if isinstance(module, cls):
+            if module._is_nvfp4:
+                module.backward_mode = backward_mode
+                module.low_memory = bool(low_memory)
+                return module
+            use_signed = signed_packing or (group_size == 64)
+            if module.group_size == group_size and module.signed_packing == use_signed:
+                module.backward_mode = backward_mode
+                module.low_memory = bool(low_memory)
+                return module
+
+        # Native compressed-tensors NVFP4 CompressedLinear detection (zero re-quantization loss!)
+        if (
+            not isinstance(module, cls)
+            and hasattr(module, "weight_packed")
+            and hasattr(module, "weight_scale")
+            and isinstance(module.weight_packed, torch.Tensor)
+            and isinstance(module.weight_scale, torch.Tensor)
+            and module.weight_packed.dtype == torch.uint8
+            and module.weight_scale.dtype == torch.float8_e4m3fn
+        ):
+            return cls.from_nvfp4(
+                module.weight_packed,
+                module.weight_scale,
+                getattr(module, "weight_global_scale", None),
+                bias=getattr(module, "bias", None),
+                backward_mode=backward_mode,
+                low_memory=low_memory,
+            )
+
+        use_signed = signed_packing or (group_size == 64)
+        in_features = int(module.in_features)
+        out_features = int(module.out_features)
+        bias = getattr(module, "bias", None)
+        layer = cls(
+            in_features=in_features,
+            out_features=out_features,
+            bias=bias is not None,
+            backward_mode=backward_mode,
+            group_size=group_size,
+            signed_packing=use_signed,
+            low_memory=low_memory,
+        )
+        with torch.no_grad():
+            if isinstance(module, cls):
+                w_fp32 = module.dequantize_weight(dtype=torch.float32)
+            else:
+                w = module.weight
+                w_fp32 = w.dequantize().float() if hasattr(w, "dequantize") else w.detach().float()
+            if use_signed:
+                packed, scales = pack_int4_signed_for_w4a8(w_fp32, group_size=group_size)
+            else:
+                packed, scales = pack_int4_g128_for_w4a8(w_fp32)
+            layer.weight_packed = packed
+            layer.weight_scale = scales
+            if bias is not None and layer.bias is not None:
+                layer.bias.data = bias.detach().clone()
+        return layer
+
+    def extra_repr(self) -> str:
+        return (
+            f"in_features={self.in_features}, out_features={self.out_features}, "
+            f"bias={self.bias is not None}, backward_mode={self.backward_mode!r}, "
+            f"group_size={self.group_size}, signed_packing={self.signed_packing}, "
+            f"is_nvfp4={self._is_nvfp4}, low_memory={self.low_memory}"
+        )
+
+
+def _is_nvfp4_compressed_checkpoint(repo_id: str | object, kwargs: dict) -> bool:
+    """Return True if ``repo_id`` is a compressed-tensors NVFP4 checkpoint."""
+    import json
+    from pathlib import Path
+
+    local_dir = Path(str(repo_id))
+    cfg_path: Optional[Path] = None
+    if local_dir.is_dir():
+        for rel in ("model/config.json", "config.json"):
+            cand = local_dir / rel
+            if cand.is_file():
+                cfg_path = cand
+                break
+    else:
+        try:
+            from huggingface_hub import hf_hub_download
+
+            dl_kw = {
+                k: kwargs[k]
+                for k in ("revision", "cache_dir", "local_files_only", "token")
+                if k in kwargs
+            }
+            for rel in ("model/config.json", "config.json"):
+                try:
+                    cfg_path = Path(hf_hub_download(str(repo_id), rel, **dl_kw))
+                    break
+                except Exception:
+                    continue
+        except Exception:
+            return False
+
+    if cfg_path is None or not cfg_path.is_file():
+        return False
+    try:
+        cfg = json.loads(cfg_path.read_text())
+    except Exception:
+        return False
+    qcfg = cfg.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        return False
+    return (
+        qcfg.get("quant_method") == "compressed-tensors"
+        and "nvfp4" in str(qcfg.get("format", "")).lower()
+    )
+
+
+def _wrap_native_nvfp4_linears(module: nn.Module) -> int:
+    """Replace compressed-tensors NVFP4 linears in-place with zero-copy ``FastW4A8Linear.from_nvfp4``."""
+    count = 0
+    for name, child in list(module.named_children()):
+        if (
+            not isinstance(child, FastW4A8Linear)
+            and hasattr(child, "weight_packed")
+            and hasattr(child, "weight_scale")
+            and isinstance(child.weight_packed, torch.Tensor)
+            and isinstance(child.weight_scale, torch.Tensor)
+            and child.weight_packed.dtype == torch.uint8
+            and child.weight_scale.dtype == torch.float8_e4m3fn
+        ):
+            setattr(
+                module,
+                name,
+                FastW4A8Linear.from_nvfp4(
+                    child.weight_packed,
+                    child.weight_scale,
+                    getattr(child, "weight_global_scale", None),
+                    bias=getattr(child, "bias", None),
+                    backward_mode="w4a8",
+                ),
+            )
+            count += 1
+        else:
+            count += _wrap_native_nvfp4_linears(child)
+    return count
+
+
+def load_theta_pipeline(
+    repo_id: str | object,
+    *,
+    device: Optional[str | torch.device] = "cuda",
+    native_nvfp4: bool = True,
+    **kwargs,
+):
+    """Load a ``WeightSpacePipeline`` fast, preserving native compressed NVFP4 tensors (~1.5s vs ~50s CPU dequant).
+
+    When ``native_nvfp4=True`` and ``repo_id`` is a ``compressed-tensors`` NVFP4 checkpoint
+    (e.g. ``dansolombrino/theta-3B-nvfp4``), overrides ``dequantize=False`` so ``weight_packed (uint8)``,
+    ``weight_scale (float8_e4m3fn)``, and ``weight_global_scale (float32)`` are loaded directly
+    without CPU BF16 dequantization and wrapped zero-copy into ``FastW4A8Linear.from_nvfp4`` so
+    both direct execution and ``accelerate_theta(..., mode="auto")`` work out of the box.
+    """
+    from theta import WeightSpacePipeline
+
+    load_kw = dict(kwargs)
+    use_native_nvfp4 = (
+        native_nvfp4
+        and "quantization_config" not in load_kw
+        and _is_nvfp4_compressed_checkpoint(repo_id, load_kw)
+    )
+    if use_native_nvfp4:
+        from transformers import CompressedTensorsConfig
+
+        try:
+            load_kw["quantization_config"] = CompressedTensorsConfig(dequantize=False)
+        except TypeError:
+            load_kw["quantization_config"] = CompressedTensorsConfig(run_compressed=True)
+
+    pipe = WeightSpacePipeline.from_pretrained(repo_id, **load_kw)
+    if device is not None:
+        pipe = pipe.to(device)
+    if use_native_nvfp4 and hasattr(pipe, "model") and isinstance(pipe.model, nn.Module):
+        _wrap_native_nvfp4_linears(pipe.model)
+    return pipe

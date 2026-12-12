@@ -38,13 +38,18 @@ ALL_BENCH_VARIANTS: tuple[str, ...] = (
     "fp8",
     "fp8+kernels",
     "fp8+kernels(fp8-bwd)",
+    "fp8+kernels(fp8-bwd,low-mem)",
     "int8-w8a8",
     "int8-w8a8+kernels",
     "int8-w8a8+kernels(int8-bwd)",
+    "int8-w8a8+kernels(int8-bwd,low-mem)",
     "w4a16-autoround",
+    "w4a16-autoround+w4a8",
+    "w4a16-autoround+w4a8-g64",
     "nvfp4",
+    "nvfp4+w4a8",
+    "nvfp4+w4a8-g64",
 )
-
 ALL_WORKLOADS: tuple[str, ...] = (
     "encode",
     "decode",
@@ -243,19 +248,27 @@ def _prepare_variant_model(
         repo_path = repo_resolver(variant) or repo_resolver(base_variant)
         if repo_path is not None:
             model = ThetaModel.from_pretrained(repo_path).eval().to(device)
+            model.requires_grad_(False)
             if variant == "fp8+kernels":
-                accelerate_theta(model, mode="fp8", backward_mode="bf16", fuse_ops=True, fp8_repack_per_channel=True)
+                accelerate_theta(model, mode="fp8", backward_mode="bf16", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage")
             elif variant == "fp8+kernels(fp8-bwd)":
-                accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True)
+                accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage")
+            elif variant == "fp8+kernels(fp8-bwd,low-mem)":
+                accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage", low_memory=True)
             elif variant == "int8-w8a8+kernels":
-                accelerate_theta(model, mode="int8", backward_mode="bf16", fuse_ops=True)
+                accelerate_theta(model, mode="int8", backward_mode="bf16", fuse_ops=True, attention_mode="sage")
             elif variant == "int8-w8a8+kernels(int8-bwd)":
-                accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True)
+                accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True, attention_mode="sage")
+            elif variant == "int8-w8a8+kernels(int8-bwd,low-mem)":
+                accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True, attention_mode="sage", low_memory=True)
+            elif variant in ("w4a16-autoround+w4a8", "nvfp4+w4a8"):
+                accelerate_theta(model, mode="w4a8", backward_mode="w4a8", fuse_ops=True, attention_mode="sage")
+            elif variant in ("w4a16-autoround+w4a8-g64", "nvfp4+w4a8-g64"):
+                accelerate_theta(model, mode="w4a8", backward_mode="w4a8", fuse_ops=True, attention_mode="sage", w4_group_size=64)
             elif variant == "bf16+compile":
                 accelerate_theta(model, mode="bf16", fuse_ops=True, compile_mode="default")
             dtype = model.autoencoder.decoder.output_layer.weight.dtype
             return model, dtype
-
     # In-memory synthetic / cloned transformation from base_model
     model = copy.deepcopy(base_model).eval()
     if variant == "fp32":
@@ -274,11 +287,18 @@ def _prepare_variant_model(
         return model, torch.bfloat16
     if variant == "fp8+kernels":
         model = model.to(device=device, dtype=torch.bfloat16)
-        accelerate_theta(model, mode="fp8", backward_mode="bf16", fuse_ops=True, fp8_repack_per_channel=True)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="fp8", backward_mode="bf16", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage")
         return model, torch.bfloat16
     if variant == "fp8+kernels(fp8-bwd)":
         model = model.to(device=device, dtype=torch.bfloat16)
-        accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage")
+        return model, torch.bfloat16
+    if variant == "fp8+kernels(fp8-bwd,low-mem)":
+        model = model.to(device=device, dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="fp8", backward_mode="fp8", fuse_ops=True, fp8_repack_per_channel=True, fp8_sm89_f16_accum=True, attention_mode="sage", low_memory=True)
         return model, torch.bfloat16
     if variant == "int8-w8a8":
         model = model.to(device=device, dtype=torch.bfloat16)
@@ -286,17 +306,33 @@ def _prepare_variant_model(
         return model, torch.bfloat16
     if variant == "int8-w8a8+kernels":
         model = model.to(device=device, dtype=torch.bfloat16)
-        accelerate_theta(model, mode="int8", backward_mode="bf16", fuse_ops=True)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="int8", backward_mode="bf16", fuse_ops=True, attention_mode="sage")
         return model, torch.bfloat16
     if variant == "int8-w8a8+kernels(int8-bwd)":
         model = model.to(device=device, dtype=torch.bfloat16)
-        accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True, attention_mode="sage")
+        return model, torch.bfloat16
+    if variant == "int8-w8a8+kernels(int8-bwd,low-mem)":
+        model = model.to(device=device, dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="int8", backward_mode="int8", fuse_ops=True, attention_mode="sage", low_memory=True)
+        return model, torch.bfloat16
+    if variant in ("w4a16-autoround+w4a8", "nvfp4+w4a8"):
+        model = model.to(device=device, dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="w4a8", backward_mode="w4a8", fuse_ops=True, attention_mode="sage")
+        return model, torch.bfloat16
+    if variant in ("w4a16-autoround+w4a8-g64", "nvfp4+w4a8-g64"):
+        model = model.to(device=device, dtype=torch.bfloat16)
+        model.requires_grad_(False)
+        accelerate_theta(model, mode="w4a8", backward_mode="w4a8", fuse_ops=True, attention_mode="sage", w4_group_size=64)
         return model, torch.bfloat16
     if variant in ("w4a16-autoround", "nvfp4"):
         raise NotImplementedError(
             f"Variant {variant!r} requires a pre-quantized checkpoint supplied via repo_resolver."
         )
-    raise ValueError(f"Unknown benchmark variant {variant!r}")
 
 
 def benchmark_kernels(

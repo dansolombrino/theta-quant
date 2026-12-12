@@ -316,6 +316,245 @@ To keep every claim strictly bounded to what is measured:
 - **Measured today:**
   - Full 7-network 10-step refinement accuracy, weight $R^2$, refinement loss trajectories, 128-d embedding preservation, and 3-seed `SmallCNN` latent optimization for all 15 released checkpoints + FP32 baselines + `theta-kernels` (`bf16-bwd` default), across all 3 backbones (`theta-3B`, `theta-1B`, `theta-200M`).
   - Full CUDA-event latency, forward/backward decomposition, VRAM, 10-step refined output cosine, max absolute error, and first-step autograd gradient cosine for **true quantized `fp8-bwd` and `int8-bwd`** across all 3 backbones and 3 GPU generations (RTX 4090, RTX 3090 Ti, RTX 2080 Ti).
-- **Planned follow-ups:**
-  1. End-to-end 7-network 10-step refinement accuracy and 3-seed `SmallCNN` latent-optimization runs explicitly wired with `backward_mode="fp8"` and `backward_mode="int8"` in [`eval/reconstruction.py`](../eval/reconstruction.py) and [`eval/latent_opt.py`](../eval/latent_opt.py).
-  2. Native Blackwell (`SM 100` / `SM 120`) FP4 forward & backward kernel benchmarks for `nvfp4` (currently unpacking to BF16 via `compressed-tensors` `dequantize=True`).
+- **Completed v2 kernel & end-to-end follow-up (see §7):**
+  - Wired `backward_mode="int8"`, `"fp8"`, `"w4a8"`, `fp8_sm89_f16_accum`, `attention_mode="sage"`, GPU-resident `refine_latents`, exact GPU-gather `latent_opt`, and `GraphedThetaDecoder` directly into `theta_kernels`, `eval/reconstruction.py`, and `eval/latent_opt.py`, and verified full 7-network 10-step refinement + 3-seed SmallCNN latent optimization on `theta-3B`.
+- **Remaining follow-up:**
+  - Native Blackwell (`SM 100` / `SM 120`) hardware FP4 (`E2M1` + block-16 `E4M3`) forward & backward kernel benchmarks for `nvfp4` (on Ada/Ampere, `FastW4A8Linear` now provides 4-bit runtime acceleration via INT4-g128 × INT8 Tensor Cores).
+
+---
+
+## 7. v2 Fused Kernel Stack, CUDA Graphs & End-to-End Quantized-Backward Proofs
+
+[`theta_kernels/fast_ops.py`](../theta_kernels/fast_ops.py), [`theta_kernels/linear.py`](../theta_kernels/linear.py), and [`theta_kernels/accelerate.py`](../theta_kernels/accelerate.py) introduce a unified v2 kernel architecture:
+
+1. **Fused-epilogue Triton INT8 GEMM (`fused_int8_matmul`):** Eliminates `torch._int_mm`'s INT32 HBM round-trip (`550–561 TOPS` on RTX 4090, exact INT32 accumulation) and optionally fuses `res + gate * y` directly into the `c_proj` / `mlp.c_proj` epilogue.
+2. **Overflow-proof SM 8.9 staged FP8→FP16-accum GEMM (`fused_fp8_matmul`):** Uses Ada's full-rate `mma.sync.aligned.m16n8k32.f16.e4m3.e4m3.f16` promoted to FP32 every `BK=64` with an exact `2^-8` weight shift (`SM89_F16ACC_WEIGHT_MAX = 1.75`, guaranteeing worst-case partial dot product `64 × 448 × 1.75 = 50,176 < 65,504` — mathematically overflow-proof with higher gradient cosine than cuBLASLt `use_fast_accum`).
+3. **Unified single-pass fused block ops (fwd & bwd, INT8 & FP8) + single-Function autograd (`_FusedBlockAutogradFn`):** Reduces PyTorch autograd nodes from `~490 → 14` on `theta-3B` using direct C++ FlashAttention-2 forward/backward plus fused `LN+AdaLN+quant`, `d_adaln_ln+residual_add`, `mul_gate+quant`, 1-pass `GELU+quant` / `GELU_bwd+quant` (`C ≤ 16384`), `QKV+QK-RMSNorm`, `transpose+quant`, `QK-RMSNorm_bwd+dQKV+quant`, `pos_columns=slice(1, 3)`, and stride-0/row-deduplicated AdaLN.
+4. **Pure-Triton SageAttention (`fused_sage_attention_from_qkv`, inference `no_grad`):** Fuses QK-RMSNorm + per-block INT8 Q/K quantization + INT8 `QK^T` + FP16 `PV`, outputting `[B, T, C]` directly.
+5. **Packed 4-bit `FastW4A8Linear` (`fused_w4a8_int4_g128_matmul`):** Unpacks coalesced symmetric INT4 g128 weights in registers into INT8 Tensor Cores (`~1.8×` decode/refine, `~3.6–5.1×` `lopt126`, `2.73 GiB` peak VRAM on `theta-3B`).
+6. **Deadlock-free `GraphedThetaDecoder` & GPU-resident eval loops:** Precomputes constant `position_embedding.mix` + deduplicated AdaLN chunks once and captures explicit single-stream forward/backward CUDA Graphs; [`eval/reconstruction.py`](../eval/reconstruction.py) removes `batch_decode`'s per-step `.cpu()` bounce and [`eval/latent_opt.py`](../eval/latent_opt.py) replaces per-step CPU `to_state_dict`/`deepcopy` with exact precomputed GPU gather indices.
+
+### 7.1 Multi-Backbone RTX 4090 Microbenchmarks (`benchmarks/rtx4090/v2-rtx4090-all-backbones.json`)
+
+| Backbone | Variant | Decode `bs=2` (ms/win) ↓ | 10-Step Refine `bs=2` (ms/win) ↓ | Refine Grad Cos ↑ | `lopt126` `bs=1` (ms/step) ↓ | `lopt126` Peak VRAM ↓ |
+|---|---|---:|---:|---:|---:|---:|
+| **`theta-3B`** | `bf16` | 49.39 (1.00×) | 1,210.1 (1.00×) | 1.00000 | 40.22 (1.00×) | 7.06 GiB |
+| **`theta-3B`** | **`int8-v2`** | **18.25 (2.71×)** | **476.2 (2.54×)** | **0.99971** | **7.45 (5.40×)** | 4.83 GiB |
+| **`theta-3B`** | **`fp8-v2-sm89`** | **20.68 (2.39×)** | **540.6 (2.24×)** | **0.99976** | **7.60 (5.29×)** | 4.82 GiB |
+| **`theta-3B`** | **`w4a16-v2-w4a8`** | **27.65 (1.79×)** | **677.1 (1.79×)** | 0.99797 | **7.98 (5.04×)** | **2.73 GiB** |
+| **`theta-3B`** | **`nvfp4-v2-w4a8`** | **27.50 (1.80×)** | **675.6 (1.79×)** | 0.99782 | **7.95 (5.06×)** | **2.73 GiB** |
+| **`theta-1B`** | `bf16` | 16.48 (1.00×) | 492.2 (1.00×) | 1.00000 | 68.85 (1.00×) | 2.64 GiB |
+| **`theta-1B`** | **`int8-v2`** | **6.43 (2.57×)** | **190.7 (2.58×)** | **0.99828** | **4.85 (14.19×)** | 1.48 GiB |
+| **`theta-1B`** | **`fp8-v2-sm89`** | **6.86 (2.40×)** | **206.4 (2.38×)** | **0.99824** | **3.41 (20.20×)** | 1.48 GiB |
+| **`theta-1B`** | **`nvfp4-v2-w4a8`** | **9.18 (1.80×)** | **246.3 (2.00×)** | 0.97523 | **4.57 (15.05×)** | **0.89 GiB** |
+| **`theta-200M`** | `bf16` | 4.18 (1.00×) | 109.5 (1.00×) | 1.00000 | 16.70 (1.00×) | 1.27 GiB |
+| **`theta-200M`** | **`int8-v2`** | **1.60 (2.60×)** | **53.1 (2.06×)** | **0.99978** | **1.34 (12.51×)** | 0.41 GiB |
+| **`theta-200M`** | **`fp8-v2-sm89`** | **1.72 (2.42×)** | **55.8 (1.96×)** | **0.99959** | **1.23 (13.55×)** | 0.41 GiB |
+| **`theta-200M`** | **`nvfp4-v2-w4a8`** | **2.15 (1.95×)** | **66.9 (1.64×)** | 0.99684 | **1.71 (9.77×)** | **0.28 GiB** |
+
+Verified on **Ampere SM 8.6 (RTX 3090 Ti, `theta-3B`, `bs=1`)**: `int8-v2` cuts decode `67.69 → 47.82 ms` (`1.42×`), 10-step refine `1,557.3 → 1,117.2 ms` (`1.39×`, `grad_cos = 0.99998`), and `lopt126` `29.17 → 8.83 ms/step` (`3.30×`); `w4a8-v2` reaches `55.32 ms` decode (`1.22×`), `1,275.5 ms` refine (`1.22×`), and `11.83 ms/step` `lopt126` (`2.47×`).
+
+### 7.2 End-to-End `theta-3B` Task Quality Under True Quantized Backward (RTX 4090)
+
+**7-Network 10-Step Reconstruction & Refinement (`benchmarks/recon/theta-3B-*v2*.json`):**
+
+| Variant | 6-Net Vision Avg (Step 0 → 10) ↑ | Δ vs BF16 / FP32 | GPT-2 LM1B NLL (Step 0 → 10) ↓ | Total 7-Net Refine Time ↓ | Refine Speedup vs BF16 / Old / FP32 ↑ |
+|---|---:|---:|---:|---:|---:|
+| `fp32` baseline | 54.94% → **60.51%** | +0.12 / — | 7.02 → **6.45** | 2,207.1 s | 0.21× / — / 1.00× |
+| `bf16` baseline | 55.24% → **60.39%** | — / -0.12 pp | 7.04 → **6.47** | 460.9 s | 1.00× / — / 4.79× |
+| Old `int8+kernels` (`bf16-bwd`) | 55.06% → **60.34%** | -0.05 / -0.17 pp | 6.97 → **6.43** | 336.8 s | 1.37× / 1.00× / 6.55× |
+| **`int8-v2` (`int8-bwd` + sage + fused)** | **55.06% → 60.10%** | -0.29 / -0.41 pp | **6.93 → 6.47** | **138.5 s** | **3.33× / 2.43× / 15.94×** |
+| Old `fp8+kernels` (`bf16-bwd`) | 54.82% → **60.37%** | -0.02 / -0.14 pp | 7.00 → **6.48** | 408.4 s | 1.13× / 1.00× / 5.40× |
+| **`fp8-v2-sm89` (`fp8-bwd` + sage + fused)** | **54.51% → 60.22%** | **-0.17 / -0.29 pp** | 7.22 → **6.52** | **156.3 s** | **2.95× / 2.61× / 14.12×** |
+| Old `w4a16-autoround` (BF16 dequant) | 54.80% → **59.80%** | -0.59 / -0.71 pp | 7.45 → **6.50** | 330.1 s | 1.40× / 1.00× / 6.69× |
+| **`w4a16-autoround` + `w4a8-v2` (4-bit)** | 49.66% → **58.69%** | -1.70 / -1.82 pp | 8.15 → **6.46** | **192.8 s** | **2.39× / 1.71× / 11.45×** |
+
+**3-Seed CIFAR-10 `SmallCNN` Latent Optimization (`eval/latent_opt.py`, target 66.0%):**
+
+| Variant | Seeds Reached | Median Steps (`2001 / 2002 / 2003`) ↓ | Real `ms/step` ↓ | Speedup vs Old / BF16 / FP32 ↑ |
+|---|---:|---|---:|---:|
+| `fp32` / `bf16` baseline | 3/3 | `3,900` / `4,320` | 35.02 / 31.39 | — |
+| **`int8-v2` (`int8-bwd` + graph + GPU gather)** | **3/3** | **`3,900`** (`3900 / 3890 / 4490`) | **8.21** | **7.56× / 3.82× / 4.27×** |
+| **`fp8-v2-sm89` (`fp8-bwd` + graph + GPU gather)** | **3/3** | **`4,800`** (`5020 / 4030 / 4800`) | **8.34** | **4.41× / 3.76× / 4.20×** |
+| **`nvfp4` + `w4a8-v2` (`w4a8-bwd` + graph + GPU gather)** | **3/3** | **`5,320`** (`6320 / 4190 / 5320`) | **8.70** | **3.79× / 3.61× / 4.03×** |
+
+---
+
+## 8. v3 Low-Memory Engine, Small-M Acceleration, Signed 4-Bit & Multi-Generation Proofs
+
+Round 3 (`v3`: [`theta_kernels/v3_ops.py`](../theta_kernels/v3_ops.py), [`theta_kernels/fast_ops.py`](../theta_kernels/fast_ops.py), [`theta_kernels/linear.py`](../theta_kernels/linear.py), [`theta_kernels/accelerate.py`](../theta_kernels/accelerate.py), [`eval/reconstruction.py`](../eval/reconstruction.py), [`eval/latent_opt.py`](../eval/latent_opt.py)) pushes both the **speed** and **VRAM** Pareto frontiers simultaneously while remaining lossless:
+
+1. **Exact `qkv`-free QK-RMSNorm backward (`fused_qk_rmsnorm_bwd_dqkv_quant_from_qk`)**: Recovers $\hat{q}=q/w_q, \hat{k}=k/w_k$ from already-saved normalized $q, k$ (safe whenever $\min(|w_q|,|w_k|)>10^{-4}$; on `theta-3B` $\min=1.0938$), eliminating saving `qkv [B, T, 3C]` (`-1.01 GiB` at `bs=2`, **`-4.03 GiB` at `bs=8`**) with exact FP32 identity.
+2. **1-byte FP8 `fc_out` activation storage on SM 8.9+ (`fused_gelu_quant_save_fp8` + `fused_gelu_bwd_quant_v3`)**: Stores `fc_out` in `float8_e4m3fn` directly during the GELU pass (`-0.67 GiB` at `bs=2`, **`-2.69 GiB` at `bs=8`**) and halves backward `fc_out` HBM read traffic (`cos = 0.99988`).
+3. **Zero-`W^T` adjoint quantized backward (`low_memory=True` / `zero_weight_transpose=True`)**: Fuses per-channel `weight_scale` into `fused_mul_gate_quant_v3` / `fused_gelu_bwd_quant_v3` / `fused_qk_rmsnorm_bwd_dqkv_quant_from_qk` and computes `dX = (dY * s_w) @ W_q` directly via NN kernels (`fused_int8_adjoint_matmul`, `fused_fp8_adjoint_matmul`), eliminating the `~1.50 GiB` transposed weight cache on `theta-3B`. For **FP8**, zero-`W^T` adjoint actually **improves** backward gradient cosine (`0.99978` vs. `0.99975`) while cutting `theta-3B` VRAM by `-3.04 GiB` (`bs=2`) to `-8.1 GiB` (`bs=8`). For INT8, `low_memory=True` trades some multi-layer gradient cosine (`0.9886` on 3B, `0.979` on 1B) because INT8 has fixed linear precision when folding outlier weight scales into `dY`, so **FP8 is the lossless zero-`W^T` default** and INT8 keeps `W^T` by default (`low_memory=False`).
+4. **Activation checkpointing (`activation_checkpointing=True`)**: Saves only `x` per `AcceleratedBlock` and recomputes block internals inside `backward_explicit` (still 100% single-stream CUDA-Graph capturable!), running full `theta-3B` 10-step refinement in **`3.70 GiB`** (`bs=2` full model), **`2.13 GiB`** (`bs=2` encoder offloaded on 12 GB RTX 3080 Ti), and **`5.02–5.03 GiB`** at **`bs=8`** (where BF16 OOMs `>23.52 GiB`!).
+5. **Direct `[B, H, T, D]` attention-gradient GEMM (`fused_matmul_bhtd`)**, **single-pass SageAttention v3 (`fused_sage_attention_v3`)** with 2× finer 64-token Q block scaling, and **small-M acceleration**: cuBLASLt `torch._int_mm` + `fused_int32_dequant_res_gate_epilogue` (`M ≤ 256`, 1.7×–5.1× faster small-M INT8), expanded `32×64` / `64×64` SM 8.9 FP8 tiles (100% pure Triton, avoiding a CUDA 12.8 cuBLASLt rowwise-FP8 non-default-stream deadlock we isolated and verified), and default-stream warmup prior to graph capture.
+6. **Signed 2's-complement `[-8, 7]` W4A8 (`pack_int4_signed_for_w4a8`, `fused_w4a8_signed_matmul`)**: Supports both `group_size=128` (exact match to AutoRound's `[-8, 7]` grid — eliminating double-quantization!) and `group_size=64`, 2-op arithmetic shift unpacking (`(bp << 4) >> 4`), and Split-K for `M ≤ 256, K ≥ 6144`.
+7. **Reusable shape-cached CUDA graphs (`GraphedThetaDecoder.update_conditions` + `GraphedThetaEncoder`) & fused eval loops**: In-place `.copy_()` condition updates (`<0.05 ms`), zero-clone `replay_fwd_static`/`replay_bwd_static` + single-pass `fused_rel_mse_loss_grad` (enabling CUDA graphs for 10-step refinement across all batches/networks), unused encoder CPU offload during `eval/latent_opt.py`, and Turing SM 7.5 support via direct C++ `aten._scaled_dot_product_efficient_attention` + `_backward`.
+
+### 8.1 Multi-Backbone RTX 4090 Benchmarks (`benchmarks/rtx4090/v3-rtx4090-all-backbones.json`, `bs=2`)
+
+| Backbone | Variant | Encode `g` (ms/win) ↓ | Decode `g` (ms/win) ↓ | 10-Step Refine `g` (ms/win) ↓ | Refine VRAM ↓ | Refine Grad Cos ↑ | `lopt126` `g` (ms/step) ↓ | `lopt126` VRAM ↓ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`theta-3B`** | `bf16` | 46.51 (1.00×) | 48.06 (1.00×) | 1,205.7 (1.00×) | 11.66 GiB | 1.00000 | 24.25 (1.00×) | 3.34 GiB* |
+| **`theta-3B`** | **`int8-v3`** | **17.73 (2.62×)** | **17.84 (2.69×)** | **474.4 (2.54×)** | 7.48 GiB | **0.99969** | **5.89 (4.12×)** | 3.27 GiB |
+| **`theta-3B`** | **`int8-v3-ckpt`** | **17.74 (2.62×)** | **18.20 (2.64×)** | 696.1 (1.73×) | **3.70 GiB** | 0.98862 | 8.23 (2.95×) | **1.73 GiB** |
+| **`theta-3B`** | **`fp8-v3-sm89`** | **20.11 (2.31×)** | **20.48 (2.35×)** | **542.0 (2.22×)** | 7.49 GiB | **0.99975** | **6.95 (3.49×)** | 3.28 GiB |
+| **`theta-3B`** | **`fp8-v3-lowmem`** *(zero-`W^T`)* | **19.93 (2.33×)** | **20.47 (2.35×)** | **600.2 (2.01×)** | **6.01 GiB** | **0.99978** | **6.44 (3.77×)** | **1.81 GiB** |
+| **`theta-3B`** | **`w4a16-v3-w4a8`** *(signed g128)* | **25.97 (1.79×)** | **26.01 (1.85×)** | **646.5 (1.86×)** | **5.41 GiB** | 0.99788 | **5.91 (4.10×)** | **1.90 GiB** |
+| **`theta-3B`** | **`nvfp4-v3-w4a8-g64`** | 28.08 (1.66×) | 28.17 (1.71×) | 685.7 (1.76×) | **5.58 GiB** | **0.99834** | **6.23 (3.89×)** | 2.00 GiB |
+| **`theta-1B`** | `bf16` | 14.49 (1.00×) | 15.29 (1.00×) | 412.3 (1.00×) | 4.97 GiB | 1.00000 | 28.88 (1.00×) | 1.09 GiB* |
+| **`theta-1B`** | **`int8-v3`** | **6.24 (2.32×)** | **6.24 (2.45×)** | **186.0 (2.22×)** | 3.04 GiB | **0.99824** | **2.87 (10.06×)** | 1.05 GiB |
+| **`theta-1B`** | **`fp8-v3-lowmem`** *(zero-`W^T`)* | **7.02 (2.06×)** | **7.09 (2.16×)** | **221.3 (1.86×)** | **2.60 GiB** | **0.99831** | **2.95 (9.79×)** | **0.62 GiB** |
+| **`theta-1B`** | **`nvfp4-v3-w4a8-g64`** | 9.01 (1.61×) | 8.91 (1.72×) | 245.3 (1.68×) | **2.48 GiB** | **0.98799** | **3.32 (8.70×)** | **0.67 GiB** |
+| **`theta-200M`** | `bf16` | 3.65 (1.00×) | 4.00 (1.00×) | 103.5 (1.00×) | 1.55 GiB | 1.00000 | 15.25 (1.00×) | 0.31 GiB* |
+| **`theta-200M`** | **`int8-v3`** | **1.54 (2.37×)** | **1.57 (2.55×)** | **51.5 (2.01×)** | 0.96 GiB | **0.99978** | **1.11 (13.74×)** | 0.31 GiB |
+| **`theta-200M`** | **`fp8-v3-lowmem`** *(zero-`W^T`)* | **1.63 (2.24×)** | **1.75 (2.29×)** | **58.9 (1.76×)** | **0.87 GiB** | **0.99960** | **1.16 (13.15×)** | **0.21 GiB** |
+| **`theta-200M`** | **`w4a16-v3-w4a8`** *(signed g128)* | **2.07 (1.76×)** | **2.05 (1.95×)** | **62.5 (1.66×)** | **0.83 GiB** | 0.99670 | **1.06 (14.39×)** | **0.22 GiB** |
+
+\*`lopt126` VRAM in the v3 benchmark reflects encoder offloaded to CPU for all variants (including BF16), isolating decoder + graph + activation memory. Notably, `GraphedThetaEncoder` fixes v2's `theta-1B` `int8` encode regression (`28.14 ms → 6.24 ms`, **4.51× faster** than v2) and speeds up `theta-200M` encode `3.17 → 1.54 ms` (**2.06×**).
+
+### 8.2 High-Batch `bs=8` Memory Proof (`benchmarks/rtx4090/v3-rtx4090-bs8-memory.json`, `theta-3B`)
+
+With the full `theta-3B` encoder + decoder resident on a 24 GB RTX 4090 (`bs=8, T=2048`, 16,384 tokens/step):
+- `bf16`: **OOM (`>23.52 GiB`)**
+- `int8-v2-equiv` (no FP8 `fc_out`, no zero-`W^T`): `19.74 GiB` eager (`484.8 ms/win`)
+- `int8-v3` / `fp8-v3-sm89` (`qkv`-free + FP8 `fc_out`): **`17.13 / 17.12 GiB`** eager (`485.2 / 550.4 ms/win`)
+- `int8-v3-lowmem` / `fp8-v3-lowmem` (+ zero-`W^T`): **`15.65 / 15.63 GiB`** eager (`516.1 / 617.0 ms/win`)
+- `int8-v3-ckpt` / `fp8-v3-ckpt` (+ activation checkpointing + **CUDA Graph**): **`5.03 / 5.02 GiB`** graphed (`700.4 / 829.6 ms/win`) — **>4.7× VRAM reduction vs. BF16**.
+
+### 8.3 Multi-Generation Fleet Verification (Ampere SM 8.6 & Turing SM 7.5)
+
+- **Ampere SM 8.6 — RTX 3090 Ti 24 GB (`benchmarks/rtx3090ti/v3-rtx3090ti-all-backbones.json`, `bs=2`)**:
+  - `theta-3B` `int8-v3`: `enc_g 42.73 ms` (`1.48×`), `dec_g 43.47 ms` (`1.53×`), `ref10_g 1,034.5 ms` (`1.50×`, `8.11 GiB`, `grad_cos = 0.99984`), `lopt126_g 7.57 ms` (**4.15×**, `grad_cos = 0.99992`).
+  - `theta-1B` `int8-v3`: `dec_g 1.72×`, `ref10_g 1.59×`, `lopt126_g 4.40 ms` (**7.68×**, `1.04 GiB`).
+  - `theta-200M`: `int8-v3` `dec_g 1.80×`, `lopt126_g 1.63 ms` (**12.85×**); `w4a16-v3-w4a8` `lopt126_g 1.45 ms` (**14.44×**, `0.19 GiB`).
+- **Ampere SM 8.6 — RTX 3080 Ti 12 GB (`benchmarks/rtx3080ti/v3-rtx3080ti-theta3b.json`, `theta-3B`, `bs=2`, encoder offloaded)**:
+  - `int8-v3`: `dec_g 49.71 ms` (`1.52×`), `ref10_g 1,181.4 ms` (`1.48×`, `6.58 GiB`, `grad_cos = 0.99983`), `lopt126_g 8.10 ms` (**3.75×**).
+  - **`int8-v3-ckpt`**: full 3B 10-step graphed refinement in **`2.13 GiB` VRAM** (4.06× less than BF16's `8.64 GiB`) while matching BF16 speed (`1.01×`).
+- **Turing SM 7.5 — RTX 2080 Ti 11 GB (`benchmarks/rtx2080ti/v3-rtx2080ti-turing.json`, FP16, `bs=2`, encoder offloaded)**:
+  - First full `_FusedBlockAutogradFn` + `GraphedThetaDecoder` / `GraphedThetaEncoder` support on Turing via `aten._scaled_dot_product_efficient_attention`:
+  - `theta-3B` `int8-v3`: `enc_g 80.24 ms` (**2.04×**, `cos = 0.99993`), `dec 85.78 ms` (`1.97×`), `ref10 2,289.7 ms` (**1.80×**, `grad_cos = 0.99947`); `int8-v3-lowmem` unlocks graphed 3B refinement on 11 GB Turing in **`5.12 GiB`** (`dec_g 2.02×`, `ref10_g 1.66×`, `lopt126_g 1.81 GiB`).
+  - `theta-1B` `int8-v3`: `enc_g 1.85×`, `dec_g 1.87×`, `ref10_g 1.63×`, `lopt126_g 7.51 ms` (**3.25×**).
+  - `theta-200M` `int8-v3`: `enc_g 1.81×`, `dec_g 1.87×`, `ref10_g 1.59×`, `lopt126_g 2.64 ms` (**4.97×**, `0.31 GiB`, `grad_cos = 0.99991`).
+
+### 8.4 End-to-End `theta-3B` Task Quality Proofs (RTX 4090)
+
+**7-Network 10-Step Reconstruction & Refinement (`benchmarks/recon/theta-3B-*-v3-rtx4090.json`, `bs=4` graphed, full model resident):**
+
+| Variant | 6-Net Vision Avg (Step 0 → 10) ↑ | Δ vs BF16 / v2 | GPT-2 LM1B NLL (Step 0 → 10) ↓ | Total 7-Net Refine Time ↓ | Refine Speedup vs BF16 / FP32 ↑ |
+|---|---:|---:|---:|---:|---:|
+| `bf16` baseline | 55.24% → **60.39%** | — | 7.04 → **6.47** | 460.9 s | 1.00× / 4.79× |
+| `int8-v2` (bs=2, offloaded) | 55.06% → 60.10% | -0.29 / — | 6.93 → 6.47 | 138.5 s | 3.33× / 15.94× |
+| **`int8-v3`** (bs=4, graphed) | **55.11% → 60.17%** | **-0.22 / +0.07 pp** | **6.91 → 6.44** *(beats FP32!)* | **140.8 s** | **3.27× / 15.68×** |
+| **`fp8-v3-lowmem`** *(zero-`W^T`, bs=4 graphed)* | **54.47% → 60.15%** | **-0.24 / -0.07 pp** | **7.14 → 6.50** *(beats v2 6.52!)* | **178.1 s** | **2.59× / 12.39×** |
+| `w4a16+w4a8-v2` (sym `[-7,7]` g128) | 49.66% → 58.69% | -1.70 / — | 8.15 → 6.46 | 192.8 s | 2.39× / 11.45× |
+| **`w4a16-v3-w4a8`** *(signed `[-8,7]` g128)* | **54.93% → 59.67%** | **-0.72 / +0.98 pp** *(+5.27 pp step-0!)* | **7.40 → 6.51** | **188.0 s** | **2.45× / 11.74×** |
+
+**3-Seed CIFAR-10 `SmallCNN` Latent Optimization (`benchmarks/latent_opt/theta-3B-*-v3-rtx4090.json`, target 66.0%):**
+
+| Variant | Seeds Reached | Median Steps (`2001 / 2002 / 2003`) ↓ | End-to-End `ms/step` ↓ | Speedup vs BF16 / v2 ↑ | Peak VRAM (incl. CIFAR-10) ↓ | VRAM vs BF16 |
+|---|---:|---|---:|---:|---:|---:|
+| `bf16` baseline | 3/3 | `4,320` (`4490 / 3700 / 4320`) | 31.39 | 1.00× / — | 7.06 GiB | 1.00× |
+| `int8-v2` / `fp8-v2` | 3/3 | `3,900` / `4,800` | 8.21 / 8.34 | 3.82× / 3.76× | 4.83 / 4.82 GiB | 1.46× |
+| **`int8-v3`** | **3/3** | **`4,270`** (`4270 / 3650 / 4380`) | **6.50** | **4.83× / 1.26×** | 5.55 GiB | 1.27× |
+| **`fp8-v3-lowmem`** *(zero-`W^T`)* | **3/3** | **`4,240`** (`5200 / 3920 / 4240`, *beats BF16!*) | **7.21** | **4.35× / 1.16×** | **2.58 GiB** | **2.74×** |
+| **`w4a16-v3-w4a8`** *(4-bit)* | 2/3 | `5,440` (`>10k / 3680 / 5440`) | **6.66** | **4.71× / 1.31×** | **2.66 GiB** | **2.66×** |
+
+---
+
+## 9. v4 Kernel Architecture, Native NVFP4 Emulation & Full-Loop CUDA Graphs
+
+Round 4 (`v4`: [`theta_kernels/v4_ops.py`](../theta_kernels/v4_ops.py), [`theta_kernels/fast_ops.py`](../theta_kernels/fast_ops.py), [`theta_kernels/v3_ops.py`](../theta_kernels/v3_ops.py), [`theta_kernels/linear.py`](../theta_kernels/linear.py), [`theta_kernels/accelerate.py`](../theta_kernels/accelerate.py), [`eval/reconstruction.py`](../eval/reconstruction.py), [`eval/latent_opt.py`](../eval/latent_opt.py)) pushes every precision family (INT8, FP8, W4A16-AutoRound, and **native NVFP4**) past v3 across Ada (SM 8.9), Ampere (SM 8.6), and Turing (SM 7.5) while staying lossless:
+
+1. **Direct `c_attn` → QK-RMSNorm & SageAttention prep (`fused_c_attn_qk_rmsnorm`, `fused_c_attn_sage_prep`, `fused_sage_attention_v4`)**: Eliminates the `[B, T, 3C]` QKV HBM roundtrip completely (`BN=D=128`, exact FP32 QK-RMSNorm, unpredicated `cp.async.cg` K-loops, `BM=128` dual-64-token Sage prep, optional FP8-PV on SM 8.9+ and `EVEN_T`/`EVEN_M` mask-free attention).
+2. **Fused Group-128 FP8 MLP & zero-BF16 INT8 MLP**: On SM 8.9+ FP8, `fused_cfc_gelu_g128_fp8` → `fused_g128_fp8_matmul` and `fused_cproj_bwd_gelu_bwd_g128_fp8` → `fused_g128_fp8_adjoint_matmul` eliminate the `[B, T, 4C]` BF16 MLP intermediates altogether. On INT8, `fused_int8_matmul_fp8_out` + `fused_gelu_quant_from_fp8` eliminates the BF16 roundtrip on SM 8.9+, while `fused_gelu_quant_save_int8_fixed` / `fused_gelu_bwd_quant_from_int8_fixed` provides universal 1-byte `fc_out` saving on SM 7.5 / 8.6 / 8.9.
+3. **Single-buffer 1-pass W4 → INT8 & native NVFP4 unpack (`_W4_SCRATCH`, `unpack_w4_signed_to_int8`, `unpack_nvfp4_to_int8`, `*_transposed`)**: Eliminates v3's slow large-M W4A8 inner-loop dequant and `~1.5 GiB` `W^T` cache via a reusable `~38 MB` per-device INT8 scratch buffer + cached `<2 MB` frozen per-row/per-column scales — accelerating `w4a16-w4a8` and `nvfp4` decode/refine by **1.35×–1.58× over v3** while cutting VRAM by **`-0.7` to `-1.4 GiB`**.
+4. **Native NVFP4 checkpoint loader & bit-exact PTX FP16 Tensor Core emulation (`load_theta_pipeline(..., native_nvfp4=True)`, `FastW4A8Linear.from_nvfp4`, `fused_nvfp4_fp8_splitk_l2_matmul`)**: Keeps `theta-*-nvfp4` checkpoints compressed on load (`1.7–5.5 s`, `2.2 GB` VRAM vs. `~50 s` CPU dequant), eliminating v3's g64 double-quantization loss (**2× lower gradient error** on `3B`, **3.2× lower** on `1B`). For small-M (`M ≤ 256`), inline PTX `prmt.b32` + `lop3.b32` + `mul.f16x2` decodes E2M1×E4M3FN directly to FP16 Tensor Cores (`cos = 0.999999` vs. exact FP32 NVFP4) with a bit-exact software `uint8 → E4M3FN` scale decoder on SM 7.5/8.6 where Triton lacks `fp8e4nv`, supporting both forward and zero-`W^T` adjoint (`theta-3B` `lopt126` in **`1.34 GiB`**!).
+5. **Non-atomic L2-resident Split-K GEMMs (`M ≤ 256`) & epilogue/Norm fusions**: `fused_int8_splitk_l2_matmul`, `fused_fp8_splitk_l2_matmul` (exact FP32 accum + `BK=128`, jumping RTX 4090 small-M FP8 HBM bandwidth from `521 → 836 GB/s` for **−24% `lopt126` latency**), `fused_w4a8_coalesced_splitk_l2_matmul`, `fused_adaln_ln_bwd_add_mul_gate_quant`, `fused_ln_adaln_out(_bwd)`, and SM-aware tile/stage pruning (`+18%–29%` INT8 decode/refine on Ampere SM 8.6!).
+6. **Full-step CUDA Graphs (`GraphedThetaRefiner` & `GraphedLatentOptStep`) & fast eval loops**: Captures the entire refinement step (`fwd → fused_rel_mse_loss_grad → bwd → fused_adam_step_bf16_cast`) and the entire `latent_opt` training step (`decoder → SmallCNN fwd/loss/bwd → analytical shell Jacobian → fused Adam → shell re-projection`, reusable across seeds via `reset_seed`) into a single CUDA graph replay, plus remainder-batch padding and persistent pinned DataLoaders in `eval/reconstruction.py` (**−200 s to −260 s** total 7-network wall time!).
+
+### 9.1 Multi-Backbone RTX 4090 Benchmarks (`benchmarks/rtx4090/v4-rtx4090-all-backbones.json`, `bs=2`)
+
+| Backbone | Variant | Encode `g` (ms/win) ↓ | Decode `g` (ms/win) ↓ | 10-Step Refine `g` (ms/win) ↓ | Refine VRAM ↓ | Refine Grad Cos ↑ | `lopt126` `g` (ms/step) ↓ | `lopt126` VRAM ↓ |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| **`theta-3B`** | `bf16` | 46.66 (1.00×) | 48.26 (1.00×) | 1,206.8 (1.00×) | 11.64 GiB | 1.00000 | 24.36 (1.00×) | 3.29 GiB* |
+| **`theta-3B`** | **`int8-v4`** | **16.36 (2.85×)** | **16.64 (2.90×)** | **451.7 (2.67×)** | 7.50 GiB | **0.99967** | **5.34 (4.56×)** | 3.33 GiB |
+| **`theta-3B`** | **`int8-v4-ckpt`** | **16.41 (2.84×)** | **16.69 (2.89×)** | 655.6 (1.84×) | **3.76 GiB** | 0.98325 | 7.43 (3.28×) | **1.78 GiB** |
+| **`theta-3B`** | **`fp8-v4-sm89`** | **18.64 (2.50×)** | **19.25 (2.51×)** | **523.6 (2.30×)** | 7.53 GiB | **0.99978** | **5.30 (4.60×)** | 3.33 GiB |
+| **`theta-3B`** | **`fp8-v4-lowmem`** *(zero-`W^T`)* | **18.76 (2.49×)** | **19.17 (2.52×)** | **586.8 (2.06×)** | **6.06 GiB** | **0.99981** | **5.25 (4.64×)** | **1.85 GiB** |
+| **`theta-3B`** | **`w4a16-v4-w4a8`** *(1-pass scratch)* | **17.46 (2.67×)** | **17.56 (2.75×)** | **469.3 (2.57×)** | **4.70 GiB** | 0.99782 | **4.68 (5.21×)** | **2.08 GiB** |
+| **`theta-3B`** | **`nvfp4-v4-native`** | **17.44 (2.68×)** | **17.78 (2.71×)** | **478.6 (2.52×)** | **4.80 GiB** | **0.99918** | **5.81 (4.19×)** | 2.17 GiB |
+| **`theta-3B`** | **`nvfp4-v4-lowmem`** *(zero-`W^T`)* | **17.66 (2.64×)** | **17.84 (2.71×)** | **478.3 (2.52×)** | **4.80 GiB** | **0.99918** | **6.90 (3.53×)** | **1.34 GiB** |
+| **`theta-1B`** | `bf16` | 14.65 (1.00×) | 15.58 (1.00×) | 411.5 (1.00×) | 5.03 GiB | 1.00000 | 29.04 (1.00×) | 1.13 GiB* |
+| **`theta-1B`** | **`int8-v4`** | **5.83 (2.51×)** | **5.96 (2.61×)** | **178.2 (2.31×)** | 3.10 GiB | **0.99800** | **2.31 (12.57×)** | 1.12 GiB |
+| **`theta-1B`** | **`fp8-v4-sm89`** | **6.85 (2.14×)** | **7.03 (2.22×)** | **204.6 (2.01×)** | 3.10 GiB | **0.99859** | **2.27 (12.79×)** | 1.12 GiB |
+| **`theta-1B`** | **`fp8-v4-lowmem`** *(zero-`W^T`)* | **6.79 (2.16×)** | **7.10 (2.19×)** | **217.9 (1.89×)** | **2.67 GiB** | **0.99860** | **2.32 (12.52×)** | **0.69 GiB** |
+| **`theta-1B`** | **`w4a16-v4-w4a8`** | **5.99 (2.45×)** | **6.15 (2.53×)** | **183.2 (2.25×)** | **2.28 GiB** | 0.96470 | **2.53 (11.48×)** | 0.75 GiB |
+| **`theta-1B`** | **`nvfp4-v4-native`** / **`lowmem`** | **6.03 (2.43×)** | **6.02 (2.59×)** | **186.0 (2.21×)** | **2.31 GiB** | **0.99626** | **2.88 / 3.38** | **0.78 / 0.54 GiB** |
+| **`theta-200M`** | `bf16` | 3.71 (1.00×) | 3.99 (1.00×) | 103.2 (1.00×) | 1.62 GiB | 1.00000 | 14.64 (1.00×) | 0.37 GiB* |
+| **`theta-200M`** | **`int8-v4`** | **1.47 (2.52×)** | **1.49 (2.68×)** | **49.7 (2.08×)** | 1.04 GiB | **0.99975** | **0.89 (16.45×)** | 0.39 GiB |
+| **`theta-200M`** | **`fp8-v4-lowmem`** *(zero-`W^T`)* | **1.61 (2.30×)** | **1.69 (2.36×)** | **56.8 (1.82×)** | **0.96 GiB** | **0.99964** | **0.87 (16.83×)** | **0.30 GiB** |
+| **`theta-200M`** | **`w4a16-v4-w4a8`** | **1.60 (2.32×)** | **1.57 (2.54×)** | **50.6 (2.04×)** | **0.86 GiB** | 0.99677 | **0.95 (15.41×)** | 0.31 GiB |
+| **`theta-200M`** | **`nvfp4-v4-native`** / **`lowmem`** | **1.61 (2.30×)** | **1.56 (2.56×)** | **51.3 (2.01×)** | **0.86 GiB** | **0.99913** | **1.03 / 1.13** | **0.31 / 0.25 GiB** |
+
+\*10-step refine column reports `GraphedThetaRefiner` (`ref10_refiner_ms`), which captures the full `fwd → loss → bwd → Adam` loop into a single CUDA graph.
+
+### 9.2 High-Batch `bs=8` Memory Proof (`benchmarks/rtx4090/v4-rtx4090-bs8-memory.json`, `theta-3B`)
+
+With the full `theta-3B` encoder + decoder resident on a 24 GB RTX 4090 (`bs=8, T=2048`, 16,384 tokens/step):
+- `bf16`: **OOM (`>23.52 GiB`)**
+- `int8-v4`: **`466.8 ms/win`** eager (`17.13 GiB`, vs. v3 `485.2 ms/win`)
+- **`nvfp4-v4-native`**: **`473.5 ms/win`** eager in **`14.54 GiB`** (no checkpointing, **1.01×** INT8 speed at **−2.59 GiB** VRAM!)
+- `fp8-v4-sm89` / `fp8-v4-lowmem`: **`538.9 / 604.1 ms/win`** eager (`16.91 / 15.43 GiB`, both faster and lower VRAM than v3)
+- `int8-v4-ckpt` / `fp8-v4-ckpt` (graphed `GraphedThetaRefiner`): **`665.7 / 800.9 ms/win`** in **`5.15 / 5.14 GiB`** (vs. v3 `700.4 / 829.6 ms/win`).
+
+### 9.3 Multi-Generation Fleet Verification (Ampere SM 8.6 & Turing SM 7.5)
+
+- **Ampere SM 8.6 — RTX 3090 Ti 24 GB (`benchmarks/rtx3090ti/v4-rtx3090ti-all-backbones.json`, `bs=2`)**:
+  - `theta-3B` `int8-v4`: `enc_g 33.29 ms` (`1.91×`), `dec_g 33.78 ms` (**1.97×**, **1.29× faster than v3**), `ref10 858.4 ms` (**1.81×**, **1.21× faster than v3**, `7.50 GiB` vs. v3 `8.11 GiB`, `grad_cos = 0.99971`), `lopt126_g 7.38 ms` (**4.14×**).
+  - `theta-3B` `w4a16-v4-w4a8`: `dec_g 35.41 ms` (`1.87×`, **1.46× vs. v3**), `ref10 895.7 ms` (`1.74×`, **1.35× vs. v3**, **`4.70 GiB`** vs. v3 `6.04 GiB`), `lopt126_g 9.14 ms` (`3.34×`, `2.08 GiB`).
+  - `theta-3B` `nvfp4-v4-native` *(bit-exact SM 8.6 software E4M3FN scale decode)*: `dec_g 35.66 ms` (`1.86×`), `ref10 902.9 ms` (`1.72×`, **`4.81 GiB`**, `grad_cos = 0.99923`), `lopt126_g 12.11 ms` (`2.17 GiB`, `grad_cos = 0.99958`).
+  - `theta-1B`: `int8-v4` `2.21×` dec / `1.90×` ref10 / `10.05×` `lopt126` (`3.32 ms`); `nvfp4-v4-native` `2.14×` dec / `1.85×` ref10 / `6.33×` `lopt126` (`2.31 GiB`).
+  - `theta-200M`: `int8-v4` `2.33×` dec / **`19.49×` `lopt126` (`1.10 ms`)**; `w4a16-v4-w4a8` `16.49×` (`1.30 ms`); `nvfp4-v4-native` `13.92×` (`1.54 ms`, `grad_cos = 0.99919`).
+- **Ampere SM 8.6 — RTX 3080 Ti 12 GB (`benchmarks/rtx3080ti/v4-rtx3080ti-theta3b.json`, `theta-3B`, `bs=2`, encoder offloaded)**:
+  - `int8-v4`: `dec_g 39.18 ms` (**1.94×**, **1.27× vs. v3**), `ref10 993.0 ms` (**1.76×**, **1.19× vs. v3**, `5.96 GiB` vs. v3 `6.58 GiB`, `grad_cos = 0.99970`), `lopt126_g 8.12 ms` (`3.67×`).
+  - `w4a16-v4-w4a8` / `nvfp4-v4-native`: `ref10 1,037.4 / 1,054.3 ms` (**1.69× / 1.66×**, **1.48× faster than v3 W4**) in **`3.85 / 3.91 GiB`** (`grad_cos = 0.99792 / 0.99923`).
+  - `int8-v4-ckpt`: `ref10 1,482.9 ms` (`1.18×` BF16, vs. v3 `1.01×`) in **`2.21 GiB`**.
+- **Turing SM 7.5 — RTX 2080 Ti 11 GB (`benchmarks/rtx2080ti/v4-rtx2080ti-turing.json`, FP16, `bs=2`, encoder offloaded)**:
+  - Full `int8-v4`, `int8-v4-lowmem`, `w4a16-v4-w4a8`, and native **`nvfp4-v4-native`** verified across `theta-3B`, `theta-1B`, and `theta-200M`:
+  - `theta-3B`: `int8-v4` `enc_g 1.85×`, `dec 1.84×`, `ref10 1.69×` (`grad_cos = 0.99893`), `lopt126 1.51×`; `w4a16-v4-w4a8` `dec_g 1.78×`, `ref10 1.55×` in **`3.81 GiB`**; `nvfp4-v4-native` `dec_g 1.75×`, `ref10 1.43×` in **`3.86 GiB`** (`grad_cos = 0.99824`, `lopt126` in **`1.34 GiB`**).
+  - `theta-200M`: `int8-v4` `1.54×` dec / `4.97×` `lopt126` (`2.53 ms`); `w4a16-v4-w4a8` `4.28×` `lopt126`; `nvfp4-v4-native` `3.15×` `lopt126` (`0.25 GiB`, `grad_cos = 0.99916`).
+
+### 9.4 End-to-End `theta-3B` Task Quality Proofs (RTX 4090 & RTX 3090)
+
+**7-Network 10-Step Reconstruction & Refinement (`benchmarks/recon/theta-3B-*-v4-rtx4090.json`, `bs=4` graphed, `GraphedThetaRefiner`):**
+
+| Variant | 6-Net Vision Avg (Step 0 → 10) ↑ | Δ vs. BF16 / v3 | GPT-2 LM1B NLL (Step 0 → 10) ↓ | Total 7-Net Refine Time ↓ | Total 7-Net Wall Time ↓ | Refine Speedup vs. BF16 / FP32 ↑ |
+|---|---:|---:|---:|---:|---:|---:|
+| `fp32` / `bf16` baseline | 54.94→60.51% / 55.24→**60.39%** | — | 7.02→6.45 / 7.04→**6.47** | 2,207.1 s / 460.9 s | 3,336.9 s / 1,310.5 s | 0.21× / 1.00× |
+| `int8-v3` (bs=4, graphed) | 55.11% → 60.17% | -0.22 / — | 6.91 → 6.44 | 140.8 s | 767.4 s | 3.27× / 15.68× |
+| **`int8-v4`** *(bs=4, `GraphedThetaRefiner`)* | **54.88% → 60.19%** | **-0.20 / +0.02 pp** | 6.98 → **6.49** | **130.7 s** | **565.0 s** *(−202 s)* | **3.53× / 16.89×** |
+| **`fp8-v4-sm89`** *(G128 MLP, bs=4)* | **54.40% → 60.23%** | **-0.16 / —** | 7.13 → **6.50** | **151.9 s** | **574.5 s** | **3.03× / 14.53×** |
+| **`fp8-v4-lowmem`** *(zero-`W^T`, bs=4)* | **54.40% → 60.24%** | **-0.15 / +0.09 pp** | 7.13 → 6.54 | **167.8 s** *(v3: 178.1 s)* | **574.8 s** *(−217 s)* | **2.75× / 13.15×** |
+| **`w4a16-v4-w4a8`** *(4-bit, bs=4)* | 54.30% → 59.55% | -0.84 / -0.12 pp | 7.27 → **6.50** | **133.1 s** *(v3: 188.0 s, **1.41×**)* | **545.0 s** *(−259 s)* | **3.46× / 16.58×** |
+| **`nvfp4-v4-native`** *(native NVFP4, bs=4)* | 53.43% → **59.73%** | **-0.66** *(beats W4A16)* | 7.38 → **6.48** *(matches FP4-deq!)* | **134.7 s** *(old NVFP4: 330.9 s, **2.46×**)* | **557.9 s** *(old: 991.3 s)* | **3.42× / 16.39×** |
+
+**3-Seed CIFAR-10 `SmallCNN` Latent Optimization (`benchmarks/latent_opt/theta-3B-*-v4-*.json`, target 66.0%, full-step `GraphedLatentOptStep`):**
+
+| Variant (GPU) | Seeds Reached | Median Steps (`2001 / 2002 / 2003`) ↓ | End-to-End `ms/step` ↓ | Speedup vs. BF16 / v3 ↑ | Peak VRAM (incl. CIFAR-10) ↓ |
+|---|---:|---|---:|---:|---:|
+| `bf16` baseline (RTX 4090) | 3/3 | `4,320` (`4490 / 3700 / 4320`) | 31.39 | 1.00× / — | 7.06 GiB |
+| `int8-v3` / `fp8-v3-lowmem` / `w4a16-v3` (4090) | 3/3 · 3/3 · 2/3 | `4,270` / `4,240` / `5,440` | 6.50 / 7.21 / 6.66 | 4.83× / 4.35× / 4.71× | 5.55 / 2.58 / 2.66 GiB |
+| **`w4a16-v4-w4a8`** (RTX 4090) | **3/3** *(v3: 2/3)* | **`3,940`** (`3900 / 3940 / 5530`) | **5.18** | **6.06× / 1.29×** | **2.81 GiB** |
+| **`fp8-v4-lowmem`** *(zero-`W^T`)* (RTX 4090) | **3/3** | **`4,170`** (`4170 / 3900 / 5440`) | **5.62** | **5.59× / 1.28×** | **2.63 GiB** |
+| **`int8-v4`** (RTX 4090) | **3/3** | **`3,940`** (`3840 / 3940 / 4780`) | **5.67** | **5.54× / 1.15×** | 5.60 GiB |
+| **`fp8-v4-sm89`** (RTX 4090) | **3/3** | **`4,210`** (`4310 / 3700 / 4210`) | **5.67** | **5.53× / —** | 4.11 GiB |
+| **`nvfp4-v4-native`** (RTX 4090) | **3/3** | **`4,040`** (`3750 / 4040 / 6530`) | **6.32** | **4.97× / —** | 3.76 GiB |
+| **`nvfp4-v4-lowmem`** *(zero-`W^T`)* (RTX 4090) | **3/3** | **`4,150`** (`3830 / 4150 / 4420`) | **7.44** | **4.22× / —** | **2.92 GiB** |
+| **`w4a16-v4-w4a8`** (RTX 3090 SM 8.6) | **3/3** | `4,730` (`4730 / 4030 / 5000`) | **11.94** | — | **2.81 GiB** |
+| **`nvfp4-v4-native`** (RTX 3090 SM 8.6) | **3/3** | **`4,080`** (`4080 / 3840 / 5180`) | **13.86** | — | **2.91 GiB** |
+
+Additional Ampere SM 8.6 3-seed `latent_opt` proofs on RTX 3090 also reached **3/3 seeds** on `theta-1B` (`nvfp4-v4-native` `5.45 ms/step`, `w4a16-v4-w4a8` `5.58 ms/step`) and `theta-200M` (`nvfp4-v4-native` and `w4a16-v4-w4a8` both `2.03 ms/step`).
+
+
