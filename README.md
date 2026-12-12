@@ -29,10 +29,10 @@ Browse all 15 checkpoints in the **[Quantized Theta Hugging Face Collection](htt
 | **`theta-1B`** (942M) | 3.77 GB | [`theta-1B-bf16`](https://huggingface.co/dansolombrino/theta-1B-bf16) (1.89 GB) | [`theta-1B-fp8`](https://huggingface.co/dansolombrino/theta-1B-fp8) (0.98 GB, **3.85×**) | [`theta-1B-int8-w8a8`](https://huggingface.co/dansolombrino/theta-1B-int8-w8a8) (0.98 GB, **3.84×**) | [`theta-1B-w4a16-autoround`](https://huggingface.co/dansolombrino/theta-1B-w4a16-autoround) (0.54 GB, **6.98×**) | [`theta-1B-nvfp4`](https://huggingface.co/dansolombrino/theta-1B-nvfp4) (0.58 GB, **6.47×**) |
 | **`theta-200M`** (216M) | 0.86 GB | [`theta-200M-bf16`](https://huggingface.co/dansolombrino/theta-200M-bf16) (0.43 GB) | [`theta-200M-fp8`](https://huggingface.co/dansolombrino/theta-200M-fp8) (0.23 GB, **3.74×**) | [`theta-200M-int8-w8a8`](https://huggingface.co/dansolombrino/theta-200M-int8-w8a8) (0.23 GB, **3.73×**) | [`theta-200M-w4a16-autoround`](https://huggingface.co/dansolombrino/theta-200M-w4a16-autoround) (0.13 GB, **6.47×**) | [`theta-200M-nvfp4`](https://huggingface.co/dansolombrino/theta-200M-nvfp4) (0.14 GB, **6.05×**) |
 
-> **Which checkpoint should I pick (with `theta-kernels` v4)?**
-> - **Peak encode/decode/refine speed (Ada, Ampere, Turing):** `int8-w8a8` (**2.90× decode / 3.53× 7-net refine** on 4090; **1.97× / 1.81×** on 3090 Ti; **1.85× / 1.69× vs FP16** on 2080 Ti).
-> - **Closest-to-BF16 fidelity + lowest 8-bit VRAM (Ada / Hopper / Blackwell):** `fp8` with `low_memory=True` (**`-0.15 pp`** vs BF16 on 7-net refine, **5.59×** latent-opt in `2.63 GiB`, lossless zero-`W^T` backward).
-> - **Smallest footprint + fast 4-bit runtime (Ada, Ampere, Turing, Blackwell):** `nvfp4` (6.61× smaller, **2.71× decode / 3.42× 7-net refine / `1.34 GiB` lowmem latent-opt** via native PTX emulation) or `w4a16-autoround` (7.15× smaller, **6.06×** end-to-end latent-opt on 4090).
+> **Which checkpoint should I pick (with `theta-kernels` v5)?**
+> - **Best fidelity + peak speed across Ada, Ampere & Turing:** `int8-w8a8` (**`60.28%` 7-net Vision avg (`-0.11 pp` vs BF16)**, **5.68×** latent opt, `bs=8` CUDA graphs at `500.9 ms/win` on 4090; **1.97× / 1.81×** on 3090 Ti; **1.85× / 1.69× vs FP16** on 2080 Ti).
+> - **Fastest `bs=2`/`bs=8` refinement + zero-`W^T` 8-bit VRAM (Ada / Hopper / Blackwell):** `fp8` (`496.0 ms/win` `bs=2` / **`496.5 ms/win` `bs=8` CUDA-graphed**, **5.70×** latent-opt; add `low_memory=True` for lossless zero-`W^T` backward).
+> - **Smallest footprint + fast 4-bit runtime (Ada, Ampere, Turing, Blackwell):** `nvfp4` (6.61× smaller, **`60.00%` 7-net Vision avg / GPT-2 NLL `6.48`**, fastest 7-net wall time `537.0 s`, `bs=8` CUDA graphs in `14.80 GiB` at `502.1 ms/win`, `1.55 GiB` lowmem `lopt126`) or `w4a16-autoround` (7.15× smaller, **sub-5 ms `4.94 ms/step` / 6.35× BF16 / 7.09× FP32** end-to-end latent-opt on 4090).
 > - **Zero extra dependencies:** `bf16` (2.0× smaller, ~4× faster than official FP32 with `wsl-theta` alone).
 
 ---
@@ -64,7 +64,7 @@ reconstructed = copy.deepcopy(net)
 reconstructed.load_state_dict(decoded.state_dict)
 ```
 
-### 2. Accelerated Inference, Quantized Backward & Full-Step CUDA Graphs (`theta-kernels` v4)
+### 2. Accelerated Inference, Quantized Backward & Full-Step CUDA Graphs (`theta-kernels` v5)
 
 ```bash
 pip install "theta-kernels @ git+https://github.com/dansolombrino/theta-quant.git"
@@ -113,7 +113,7 @@ Unlike autoregressive LLM decoding (`M = 1` token per step, memory-bandwidth bou
 - **Refinement & latent optimization spend ~60–75% of wall time in `backward()`** (`dX = dY @ W` through the frozen decoder; `dW` is never computed). Quantized Tensor-Core backward (`int8` / `fp8` / `w4a8` + zero-`W^T` adjoint) paired with single-Function block autograd (`~490 → 14` nodes) and full-step CUDA graphs cuts refinement and latent-opt latency by **2.7–6.1× vs BF16** while preserving gradient cosine at **`> 0.999`**.
 - **Small-`M` latent optimization (`M ≤ 256`) is bandwidth- and launch-bound:** Non-atomic L2-resident Split-K GEMMs (pushing RTX 4090 small-`M` FP8 HBM bandwidth from `521 → 836 GB/s`), inline-PTX NVFP4 decode, and full-step `GraphedLatentOptStep` unlock **5–6×** speedups on `theta-3B` and **12–19.5×** on `theta-1B` / `theta-200M`.
 
-> **Deep Dive:** See [`docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md`](docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md) for the full v1 → v2 → v3 → v4 kernel evolution, roofline analysis, VRAM breakdown, and every cross-GPU benchmark table.
+> **Deep Dive:** See [`docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md`](docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md) for the full v1 → v2 → v3 → v4 → v5 kernel evolution, roofline analysis, VRAM breakdown, and every cross-GPU benchmark table.
 
 ---
 

@@ -111,9 +111,9 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "hardware": {
             "Turing (RTX 2080 Ti / T4, SM75)": "Dequantized FP16 fallback",
             "Ampere (RTX 3090 / A100, SM80/86)": "Dequantized BF16 fallback (drop-in)",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native FP8 Tensor Cores (`theta-kernels` v4: up to 2.52× decode, 3.03× 7-net refine, 5.59× latent opt vs BF16; zero-`W^T` `low_memory=True`)",
-            "Hopper (H100 / H200, SM90)": "Native FP8 Tensor Cores (`theta-kernels` v4)",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native FP8 Tensor Cores (`theta-kernels` v4)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native FP8 Tensor Cores (`theta-kernels` v5: 532 TOPS cuBLASLt + quantized FA2 bwd; up to 3.22× 7-net refine, 5.70× latent opt vs BF16, non-checkpointed `bs=8` CUDA graphs at `496.5 ms/win`; zero-`W^T` `low_memory=True`)",
+            "Hopper (H100 / H200, SM90)": "Native FP8 Tensor Cores (`theta-kernels` v5)",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native FP8 Tensor Cores (`theta-kernels` v5)",
         },
         "expected_compression": 3.85,
     },
@@ -129,11 +129,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "torchao>=0.10"],
         "extra_tags": ["quantized", "int8", "w8a8", "smoothquant", "torchao"],
         "hardware": {
-            "Turing (RTX 2080 Ti / T4, SM75)": "Native INT8 IMMA + auto FP16 (`theta-kernels` v4: up to 1.85× decode / 1.69× refine vs FP16; fits `theta-3B` on 11 GB)",
-            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native INT8 Tensor Cores (`theta-kernels` v4: up to 1.97× decode / 1.81× refine vs BF16)",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` v4: up to 2.90× decode, 3.53× 7-net refine, 5.54× latent opt vs BF16)",
-            "Hopper (H100 / H200, SM90)": "Native INT8 Tensor Cores (`theta-kernels` v4)",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native INT8 Tensor Cores (`theta-kernels` v4)",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Native INT8 IMMA + auto FP16 (`theta-kernels` v5: up to 1.85× decode / 1.69× refine vs FP16; fits `theta-3B` on 11 GB)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native INT8 Tensor Cores (`theta-kernels` v5: up to 1.97× decode / 1.81× refine vs BF16)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` v5: Group-128 INT8 MLP + quantized FA2 bwd; `60.28%` 7-net Vision avg `-0.11 pp` vs BF16, 5.68× latent opt, `bs=8` CUDA graphs at `500.9 ms/win`)",
+            "Hopper (H100 / H200, SM90)": "Native INT8 Tensor Cores (`theta-kernels` v5)",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native INT8 Tensor Cores (`theta-kernels` v5)",
         },
         "expected_compression": 3.85,
     },
@@ -149,11 +149,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "compressed-tensors>=0.15"],
         "extra_tags": ["quantized", "int4", "w4a16", "autoround", "compressed-tensors"],
         "hardware": {
-            "Turing (RTX 2080 Ti / T4, SM75)": "Signed W4A8 kernels (`theta-kernels` v4: up to 1.78× decode / 1.55× refine vs FP16 in 3.81 GiB)",
-            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Signed W4A8 kernels (`theta-kernels` v4: up to 1.87× decode / 1.74× refine vs BF16 in 4.70 GiB) + drop-in BF16 unpack",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Signed W4A8 kernels (`theta-kernels` v4: up to 2.75× decode, 3.46× 7-net refine, 6.06× latent opt vs BF16) + drop-in BF16 unpack",
-            "Hopper (H100 / H200, SM90)": "Signed W4A8 kernels (`theta-kernels` v4) + drop-in BF16 unpack",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Signed W4A8 kernels (`theta-kernels` v4) + drop-in BF16 unpack",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Signed W4A8 kernels (`theta-kernels` v5: up to 1.78× decode / 1.55× refine vs FP16 in 3.81 GiB)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Signed W4A8 kernels (`theta-kernels` v5: up to 1.87× decode / 1.74× refine vs BF16 in 4.70 GiB) + drop-in BF16 unpack",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Signed W4A8 kernels (`theta-kernels` v5: exact row scales + fused small-M Split-K; sub-5 ms `4.94 ms/step` / 6.35× BF16 / 7.09× FP32 latent opt in `2.78 GiB`) + drop-in BF16 unpack",
+            "Hopper (H100 / H200, SM90)": "Signed W4A8 kernels (`theta-kernels` v5) + drop-in BF16 unpack",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Signed W4A8 kernels (`theta-kernels` v5) + drop-in BF16 unpack",
         },
         "expected_compression": 6.9,
     },
@@ -169,11 +169,11 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "runtime_packages": ["wsl-theta", "compressed-tensors>=0.15"],
         "extra_tags": ["quantized", "fp4", "nvfp4", "compressed-tensors"],
         "hardware": {
-            "Turing (RTX 2080 Ti / T4, SM75)": "Native NVFP4 emulation (`theta-kernels` v4: up to 1.75× decode / 1.43× refine vs FP16 in 3.86 GiB; `1.34 GiB` latent opt)",
-            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native NVFP4 emulation (`theta-kernels` v4: up to 1.86× decode / 1.72× refine vs BF16 in 4.81 GiB) + drop-in BF16 unpack",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native NVFP4 emulation (`theta-kernels` v4: up to 2.71× decode, 3.42× 7-net refine, 4.97× latent opt vs BF16; `1.34 GiB` lowmem)",
-            "Hopper (H100 / H200, SM90)": "Native NVFP4 emulation (`theta-kernels` v4) + drop-in BF16 unpack",
-            "Blackwell (RTX 5090 / B200, SM100/120)": "Native Blackwell FP4 Tensor Cores + `theta-kernels` v4 / drop-in unpack",
+            "Turing (RTX 2080 Ti / T4, SM75)": "Native NVFP4 emulation (`theta-kernels` v5: up to 1.75× decode / 1.43× refine vs FP16 in 3.86 GiB; `1.34 GiB` latent opt)",
+            "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native NVFP4 emulation (`theta-kernels` v5: up to 1.86× decode / 1.72× refine vs BF16 in 4.81 GiB) + drop-in BF16 unpack",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native NVFP4 emulation (`theta-kernels` v5: 1-pass `NVFP4→FP8` unpack cuts error 3×, `60.00%` 7-net Vision avg `+0.27 pp` / GPT-2 NLL `6.48`, fastest 7-net wall time `537.0 s`, `bs=8` CUDA graphs in `14.80 GiB` at `502.1 ms/win`)",
+            "Hopper (H100 / H200, SM90)": "Native NVFP4 emulation (`theta-kernels` v5) + drop-in BF16 unpack",
+            "Blackwell (RTX 5090 / B200, SM100/120)": "Native Blackwell FP4 Tensor Cores + `theta-kernels` v5 / drop-in unpack",
         },
         "expected_compression": 6.4,
     },
@@ -915,9 +915,9 @@ refined = EncodedModel(latents=refined_latents, state_dict=encoded.state_dict)
 reconstructed.load_state_dict(pipeline.decode(refined, batch_size=8).state_dict)
 ```
 
-### Optional: Fused Kernel Acceleration (`theta-kernels` v4)
+### Optional: Fused Kernel Acceleration (`theta-kernels` v5)
 
-For up to **2.90× faster** decode, **3.53× faster** 7-network 10-step refinement (**16.89× vs FP32**), and **6.06× faster** latent optimization over BF16 on Ada (RTX 4090), **1.86–1.97×** on Ampere (RTX 3090 Ti / 3080 Ti), and **1.75–1.85× vs FP16** on 11 GB Turing (RTX 2080 Ti) — including **native compressed NVFP4 emulation**, **1-pass signed W4A8**, **zero-`W^T` low-memory backward**, and **full-step CUDA graphs** — wrap the pipeline with [`theta-kernels`]({GITHUB_REPO_URL}):
+For **pure-Triton quantized FlashAttention-2 backward**, **Group-128 INT8 MLP fusion** (`60.28%` 7-net Vision avg, `-0.11 pp` vs BF16), **532 TOPS SM 8.9 FP8 `cuBLASLt`**, **1-pass `NVFP4→FP8` unpack** (`+0.27 pp` Vision recovery, `537.0 s` 7-net wall time), **sub-5 ms (`4.94 ms/step`, 6.35× BF16 / 7.09× FP32) latent optimization**, and **non-checkpointed `bs=8` (16k tokens/step) CUDA graphs** on 24 GB Ada — plus **1.86–1.97×** on Ampere (RTX 3090 Ti / 3080 Ti) and **1.75–1.85× vs FP16** on 11 GB Turing (RTX 2080 Ti) — wrap the pipeline with [`theta-kernels`]({GITHUB_REPO_URL}) (`quantized_attn_bwd="auto"` is enabled automatically):
 
 ```bash
 pip install "theta-kernels @ git+{GITHUB_REPO_URL}.git"
