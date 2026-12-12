@@ -147,6 +147,8 @@ if _TRITON_AVAILABLE:
         configs=[
             # SM 8.6 / 8.9+ Ampere & Ada pipelined configs (GROUP_M=8 & GROUP_M=4)
             triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=4, num_stages=4),
+            triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 4}, num_warps=4, num_stages=4),
             triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=8, num_stages=3),
             triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 4}, num_warps=4, num_stages=3),
             triton.Config({"BM": 128, "BN": 128, "BK": 128, "GROUP_M": 8}, num_warps=4, num_stages=3),
@@ -221,20 +223,22 @@ if _TRITON_AVAILABLE:
         rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
         m_mask = rm < M
         n_mask = rn < N
+        rm_s = tl.where(m_mask, rm, 0)
+        rn_s = tl.where(n_mask, rn, 0)
 
-        a_ptrs = A_ptr + rm[:, None].to(tl.int64) * sa_m + rk[None, :].to(tl.int64) * sa_k
-        b_ptrs = B_ptr + rn[None, :].to(tl.int64) * sb_n + rk[:, None].to(tl.int64) * sb_k
+        a_ptrs = A_ptr + rm_s[:, None].to(tl.int64) * sa_m + rk[None, :].to(tl.int64) * sa_k
+        b_ptrs = B_ptr + rn_s[None, :].to(tl.int64) * sb_n + rk[:, None].to(tl.int64) * sb_k
 
         acc = tl.zeros((BM, BN), dtype=tl.int32)
         num_k = tl.cdiv(K, BK)
         for kb in range(0, num_k):
             if EVEN_K:
-                a = tl.load(a_ptrs, mask=m_mask[:, None], other=0)
-                b = tl.load(b_ptrs, mask=n_mask[None, :], other=0)
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
             else:
                 k_mask = (kb * BK + rk) < K
-                a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0)
-                b = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0)
+                a = tl.load(a_ptrs, mask=k_mask[None, :], other=0)
+                b = tl.load(b_ptrs, mask=k_mask[:, None], other=0)
             acc = tl.dot(a, b, acc=acc, out_dtype=tl.int32)
             a_ptrs += BK * sa_k
             b_ptrs += BK * sb_k
@@ -337,20 +341,22 @@ if _TRITON_AVAILABLE:
         rk = tl.max_contiguous(tl.multiple_of(tl.arange(0, BK), BK), BK)
         m_mask = rm < M
         n_mask = rn < N
+        rm_s = tl.where(m_mask, rm, 0)
+        rn_s = tl.where(n_mask, rn, 0)
 
-        a_ptrs = A_ptr + rm[:, None].to(tl.int64) * sa_m + rk[None, :].to(tl.int64) * sa_k
-        b_ptrs = B_ptr + rn[None, :].to(tl.int64) * sb_n + rk[:, None].to(tl.int64) * sb_k
+        a_ptrs = A_ptr + rm_s[:, None].to(tl.int64) * sa_m + rk[None, :].to(tl.int64) * sa_k
+        b_ptrs = B_ptr + rn_s[None, :].to(tl.int64) * sb_n + rk[:, None].to(tl.int64) * sb_k
 
         acc_f32 = tl.zeros((BM, BN), dtype=tl.float32)
         num_k = tl.cdiv(K, BK)
         for kb in range(0, num_k):
             if EVEN_K:
-                a = tl.load(a_ptrs, mask=m_mask[:, None], other=0.0)
-                b = tl.load(b_ptrs, mask=n_mask[None, :], other=0.0)
+                a = tl.load(a_ptrs)
+                b = tl.load(b_ptrs)
             else:
                 k_mask = (kb * BK + rk) < K
-                a = tl.load(a_ptrs, mask=m_mask[:, None] & k_mask[None, :], other=0.0)
-                b = tl.load(b_ptrs, mask=k_mask[:, None] & n_mask[None, :], other=0.0)
+                a = tl.load(a_ptrs, mask=k_mask[None, :], other=0.0)
+                b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
             acc_f32 += tl.dot(a, b, out_dtype=tl.float16).to(tl.float32)
             a_ptrs += BK * sa_k
             b_ptrs += BK * sb_k
@@ -1152,6 +1158,8 @@ if _TRITON_AVAILABLE:
     @triton.autotune(
         configs=[
             triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=4, num_stages=3),
+            triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=4, num_stages=4),
+            triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 4}, num_warps=4, num_stages=4),
             triton.Config({"BM": 128, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=8, num_stages=3),
             triton.Config({"BM": 64, "BN": 128, "BK": 64, "GROUP_M": 8}, num_warps=4, num_stages=4),
         ],

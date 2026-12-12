@@ -203,6 +203,35 @@ def _train_loop(
     }
 
 
+class _FusedSmallCNNGatherFn(torch.autograd.Function):
+    """Single-kernel Triton gather/scatter for concatenated SmallCNN weights from decoded tokens."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        decoded_tokens: torch.Tensor,
+        flat_indices: torch.Tensor,
+        mean_vec: torch.Tensor,
+        num_elements: int,
+    ) -> torch.Tensor:
+        from theta_kernels.v5_smallm import fused_smallcnn_gather_weights
+
+        ctx.save_for_backward(flat_indices)
+        ctx.num_elements = num_elements
+        ctx.orig_shape = decoded_tokens.shape
+        return fused_smallcnn_gather_weights(decoded_tokens, flat_indices, mean_vec=mean_vec, out_dtype=torch.float32)
+
+    @staticmethod
+    def backward(ctx, grad_flat: torch.Tensor):
+        from theta_kernels.v5_smallm import fused_smallcnn_scatter_grad
+
+        (flat_indices,) = ctx.saved_tensors
+        grad_tok = fused_smallcnn_scatter_grad(
+            grad_flat, flat_indices, num_elements=ctx.num_elements, out_dtype=torch.float32
+        )
+        return grad_tok.view(ctx.orig_shape), None, None, None
+
+
 class GraphedLatentOptStep:
     """Full-step CUDA-Graphed latent optimization runner for CIFAR-10 ``SmallCNN``.
 
@@ -250,13 +279,26 @@ class GraphedLatentOptStep:
         self.z_param = nn.Parameter(z_init.detach().float().clone().contiguous())
         self.z_grad_static = torch.zeros_like(self.z_param)
         self.z_param.grad = self.z_grad_static
+        self._m_static = torch.zeros_like(self.z_param)
+        self._v_static = torch.zeros_like(self.z_param)
+        self._step_buf_i32 = torch.zeros((1,), device=self.device, dtype=torch.int32)
+        self._inv_norm_static = torch.ones((self.n_tokens,), device=self.device, dtype=torch.float32)
         self.base_offset_static = {
             name: base_offset[name].detach().float().clone().contiguous()
             for name in self.param_names
         }
-        self.optimizer = torch.optim.Adam(
-            [self.z_param], lr=self.lr, fused=True, capturable=True
-        )
+        # Concatenate all param gather indices & base offsets for 1-kernel v5 gather/scatter!
+        self._concat_indices = torch.cat([self.gpu_gather_idx[name] for name in self.param_names], dim=0).contiguous()
+        self._concat_base_offset = torch.cat(
+            [self.base_offset_static[name].reshape(-1) for name in self.param_names], dim=0
+        ).contiguous()
+        self._param_slices: list[tuple[str, int, int, tuple[int, ...]]] = []
+        off = 0
+        for name in self.param_names:
+            sz = int(self.gpu_gather_idx[name].numel())
+            self._param_slices.append((name, off, off + sz, self.gpu_shapes[name]))
+            off += sz
+        self._num_decoded_elems = int(self.n_tokens * int(graphed_runner.out_w.shape[0]))
 
         self._stream = graphed_runner._stream
         self._capture_graphs()
@@ -289,49 +331,59 @@ class GraphedLatentOptStep:
         )
 
     def _run_step(self, *, keep_on_shell: bool) -> None:
+        from theta_kernels.v5_smallm import fused_shell_bwd_and_adam_step, fused_shell_project_fwd
+
         x_b = self.x_train.index_select(0, self.idx_static)
         y_b = self.y_train.index_select(0, self.idx_static)
 
         with torch.no_grad():
-            norm = self.z_param.data.norm(p=2, dim=-1, keepdim=True)
-            denom = norm.clamp_min(1e-12)
-            u = self.z_param.data / denom
-            z_s = self.radius * u
-            self.graphed_runner.z_static.copy_(z_s[None].to(self.dec_dtype))
+            _, inv_norm = fused_shell_project_fwd(
+                self.z_param.data,
+                self.radius,
+                out_dtype=self.dec_dtype,
+                z_proj_out=self.graphed_runner.z_static[0],
+                inv_norm_out=self._inv_norm_static,
+            )
             out_static, saved, xp, mf, rf = self.graphed_runner._run_fwd_explicit(
                 self.graphed_runner.z_static
             )
 
         with torch.enable_grad():
-            decoded_f32 = out_static[0].float().detach().requires_grad_(True)
-            flat = decoded_f32.reshape(-1)
+            decoded_in = out_static[0].detach().requires_grad_(True)
+            w_flat = _FusedSmallCNNGatherFn.apply(
+                decoded_in, self._concat_indices, self._concat_base_offset, self._num_decoded_elems
+            )
             weights = {
-                name: self.base_offset_static[name]
-                + flat.index_select(0, self.gpu_gather_idx[name]).view(self.gpu_shapes[name])
-                for name in self.param_names
+                name: w_flat[s:e].view(shp) for name, s, e, shp in self._param_slices
             }
             logits = functional_call(self.latent_net, weights, (x_b,))
             loss = F.cross_entropy(logits, y_b)
-            d_decoded = torch.autograd.grad(loss, decoded_f32)[0]
+            d_decoded = torch.autograd.grad(loss, decoded_in)[0]
 
         with torch.no_grad():
             self.graphed_runner.dout_static.copy_(d_decoded[None].to(self.dec_dtype))
             dz_static = self.graphed_runner._run_bwd_explicit(
                 self.graphed_runner.dout_static, saved, xp, mf, rf
             )
-            # Exact analytical backward through y = r * z / clamp_min(||z||, 1e-12):
-            # dy/dz = (r / denom) * (g - 1_{||z|| > eps} * (g . u) * u)
-            g = dz_static[0].float()
-            dot = (g * u).sum(dim=-1, keepdim=True)
-            proj = torch.where(norm > 1e-12, dot * u, 0.0)
-            dz = (self.radius / denom) * (g - proj)
-            self.z_grad_static.copy_(dz)
-            self.optimizer.step()
-            if keep_on_shell:
-                self.z_param.data.copy_(self.radius * F.normalize(self.z_param.data, dim=-1))
+            fused_shell_bwd_and_adam_step(
+                dz_static[0],
+                self.z_param.data,
+                inv_norm,
+                self._m_static,
+                self._v_static,
+                self._step_buf_i32,
+                lr=self.lr,
+                beta1=0.9,
+                beta2=0.999,
+                eps=1e-8,
+                radius=self.radius,
+                project_after=keep_on_shell,
+                z_out=self.graphed_runner.z_static[0],
+                out_dtype=self.dec_dtype,
+            )
 
     def _capture_graphs(self) -> None:
-        # 1 warmup pass on default stream to initialize cuDNN Conv2d & fused Adam state buffers
+        # 1 warmup pass on default stream to initialize cuDNN Conv2d & Triton autotuners
         # at fixed GPU addresses outside the captured graph pool.
         self._run_step(keep_on_shell=True)
         torch.cuda.synchronize(self.device)
@@ -342,6 +394,8 @@ class GraphedLatentOptStep:
             self._run_step(keep_on_shell=True)
             self._run_step(keep_on_shell=False)
         torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
 
         pool = torch.cuda.graphs.graph_pool_handle()
 
@@ -363,12 +417,12 @@ class GraphedLatentOptStep:
         with torch.no_grad():
             self.z_param.data.copy_(z_init)
             self.z_grad_static.zero_()
-            for state in self.optimizer.state.values():
-                for val in state.values():
-                    if torch.is_tensor(val):
-                        val.zero_()
-            for name in self.param_names:
+            self._m_static.zero_()
+            self._v_static.zero_()
+            self._step_buf_i32.zero_()
+            for name, s, e, _ in self._param_slices:
                 self.base_offset_static[name].copy_(base_offset[name])
+                self._concat_base_offset[s:e].copy_(base_offset[name].reshape(-1))
 
     def reset_seed(
         self,

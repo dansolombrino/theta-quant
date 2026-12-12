@@ -1334,12 +1334,14 @@ def refine_latents(
                             graphed_runner = None
                     if graphed_runner is None:
                         try:
+                            want_refiner = GraphedThetaRefiner is not None
                             graphed_runner = GraphedThetaDecoder(
                                 autoencoder.decoder,
                                 z_init.detach().to(dec_dtype),
                                 positions,
                                 conds,
                                 capture_inf=(not owns_cache),
+                                capture_graphs=(not want_refiner),
                             )
                             if eff_bs == batch_size:
                                 active_cache[shape_key] = graphed_runner
@@ -1357,6 +1359,11 @@ def refine_latents(
                                 ephemeral_refiner = True
                         except Exception:
                             graphed_refiner = None
+                            if getattr(graphed_runner, "_g_fwd", None) is None:
+                                try:
+                                    graphed_runner._capture_graphs()
+                                except Exception:
+                                    graphed_runner = None
 
             if graphed_refiner is None and graphed_runner is None:
                 # Unpad before falling back to eager direct decoder so we never waste compute on pad rows

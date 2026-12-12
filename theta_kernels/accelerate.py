@@ -69,6 +69,13 @@ from .v4_ops import (
     fused_ln_adaln_out_bwd,
     fused_sage_attention_v4,
 )
+from .v5_attn import (
+    fused_sage_attention_v5_bwd,
+    fused_sage_attention_v5_fwd,
+)
+from .v5_mlp_gemm import (
+    fused_row_to_g128_int8_quant,
+)
 
 
 @dataclass
@@ -91,6 +98,8 @@ class KernelConfig:
     w4_group_size: int = 128  # 64 | 128
     w4_signed_packing: bool = True
     low_memory: bool = False
+    # v5 quantized attention backward knob ("auto" | "fp8" | "int8" | "never")
+    quantized_attn_bwd: str = "auto"
 
 
 def _detect_linear_mode(linear: nn.Module) -> str:
@@ -156,20 +165,38 @@ def _convert_core_linear(linear: nn.Module, cfg: KernelConfig, resolved_mode: st
     raise ValueError(f"Unsupported mode {resolved_mode!r}; expected 'auto', 'int8', 'fp8', 'w4a8', or 'bf16'.")
 
 
-def _linear_quant_kind(linear: nn.Module) -> Optional[str]:
+def _linear_quant_kind(linear: nn.Module, M: Optional[int] = None) -> Optional[str]:
     """Return 'int8' or 'fp8' if ``linear`` supports fused rowwise ``forward_prequant``."""
-    if isinstance(linear, (FastInt8W8A8Linear, FastW4A8Linear)):
+    if isinstance(linear, FastInt8W8A8Linear):
+        return "int8"
+    if isinstance(linear, FastW4A8Linear):
+        # On SM 8.9+ at M > 256, unpack NVFP4 -> FP8 (3x lower error + 532 TOPS cuBLASLt!).
+        # At M <= 256 (lopt126), keep INT8 so NVFP4 uses fast F16_INNER fwd + W4A8 cached-W^T bwd!
+        if (
+            linear._is_nvfp4
+            and linear.weight_packed.is_cuda
+            and _get_cc(linear.weight_packed.device) >= (8, 9)
+            and (M is None or M > 256)
+        ):
+            return "fp8"
         return "int8"
     if isinstance(linear, FastFp8W8A8Linear) and linear.block_size is None:
         return "fp8"
     return None
 
 
-def _linear_bwd_quant_kind(linear: nn.Module) -> Optional[str]:
+def _linear_bwd_quant_kind(linear: nn.Module, M: Optional[int] = None) -> Optional[str]:
     """Return 'int8' or 'fp8' if ``linear`` supports fused rowwise ``backward_prequant``."""
     if isinstance(linear, FastInt8W8A8Linear) and linear.backward_mode == "int8":
         return "int8"
     if isinstance(linear, FastW4A8Linear) and linear.backward_mode in ("w4a8", "int8"):
+        if (
+            linear._is_nvfp4
+            and linear.weight_packed.is_cuda
+            and _get_cc(linear.weight_packed.device) >= (8, 9)
+            and (M is None or M > 256)
+        ):
+            return "fp8"
         return "int8"
     if isinstance(linear, FastFp8W8A8Linear) and linear.block_size is None and linear.backward_mode == "fp8":
         return "fp8"
@@ -255,11 +282,16 @@ class AcceleratedSelfAttention(nn.Module):
     ) -> torch.Tensor:
         hs = C // self.n_head
         eps = float(getattr(self.q_norm, "eps", 1e-6))
-        proj_qkind = _linear_quant_kind(self.c_proj) if self.fuse_ops else None
+        proj_qkind = _linear_quant_kind(self.c_proj, B * T) if self.fuse_ops else None
         is_inference = not (torch.is_grad_enabled() and (qkv.requires_grad or (res is not None and res.requires_grad)))
 
         if is_inference and self.fuse_ops and self._use_sage_inference(qkv, T) and _get_cc(qkv.device) >= (8, 0):
-            y = fused_sage_attention_v3(qkv, self.q_norm.weight, self.k_norm.weight, self.n_head, eps=eps)
+            # When c_attn ran cuBLASLt FP8 (532 TOPS), use SageAttn v5 fwd -> cuBLASLt c_proj!
+            from .v5_attn import fused_sage_prep_from_qkv_bf16
+            q, k, v = fused_qkv_qk_rmsnorm(qkv, self.q_norm.weight, self.k_norm.weight, self.n_head, eps=eps)
+            v_fp8 = _get_cc(qkv.device) >= (8, 9)
+            q_i8, q_s, k_i8, k_s, v_t, v_s = fused_sage_prep_from_qkv_bf16(q, k, v, v_fp8=v_fp8)
+            y = fused_sage_attention_v5_fwd(q_i8, q_s, k_i8, k_s, v_t, v_s, out_dtype=qkv.dtype)
             if proj_qkind is not None:
                 q_y, s_y = fused_row_quant_fp8(y) if proj_qkind == "fp8" else fused_row_quant_int8(y)
                 return self.c_proj.forward_prequant(q_y, s_y, out_dtype=y.dtype, res=res, gate=gate, seq_len=T)
@@ -309,10 +341,10 @@ class AcceleratedSelfAttention(nn.Module):
         B, T, C = x_q.shape
         M = B * T
         eps = float(getattr(self.q_norm, "eps", 1e-6))
-        proj_qkind = _linear_quant_kind(self.c_proj) if self.fuse_ops else None
+        proj_qkind = _linear_quant_kind(self.c_proj, M) if self.fuse_ops else None
         is_inference = not (torch.is_grad_enabled() and (x_q.requires_grad or (res is not None and res.requires_grad)))
 
-        # v4 Path A: Fused c_attn + SageAttention v4 prep (ZERO [B, T, 3C] QKV HBM; SM 7.5/8.6/8.9+!)
+        # v5 Path A: Fused c_attn + SageAttention v5 prep + direct quantized g128 output -> c_proj!
         if (
             is_inference
             and self.fuse_ops
@@ -333,7 +365,26 @@ class AcceleratedSelfAttention(nn.Module):
                 eps=eps,
                 v_fp8=v_fp8,
             )
-            y = fused_sage_attention_v4(q_i8, q_s, k_i8, k_s, v_t, v_s, out_dtype=out_dtype)
+            hs = C // self.n_head
+            if (
+                proj_qkind is not None
+                and hs == 128
+                and hasattr(self.c_proj, "forward_g128")
+                and (self.c_proj.in_features % 128 == 0)
+            ):
+                q_y, s_y = fused_sage_attention_v5_fwd(
+                    q_i8,
+                    q_s,
+                    k_i8,
+                    k_s,
+                    v_t,
+                    v_s,
+                    out_dtype=out_dtype,
+                    out_quant=proj_qkind,
+                    scale_layout="hm",
+                )
+                return self.c_proj.forward_g128(q_y, s_y, out_dtype=out_dtype, res=res, gate=gate, seq_len=T)
+            y = fused_sage_attention_v5_fwd(q_i8, q_s, k_i8, k_s, v_t, v_s, out_dtype=out_dtype)
             if proj_qkind is not None:
                 q_y, s_y = fused_row_quant_fp8(y) if proj_qkind == "fp8" else fused_row_quant_int8(y)
                 return self.c_proj.forward_prequant(q_y, s_y, out_dtype=out_dtype, res=res, gate=gate, seq_len=T)
@@ -342,12 +393,12 @@ class AcceleratedSelfAttention(nn.Module):
                 out = gate * out
             return res + out if res is not None else out
 
-        # v4 Path B: Fused c_attn + QK-RMSNorm -> SDPA (ZERO [B, T, 3C] QKV HBM!)
+        # v5 Path B: Fused c_attn + QK-RMSNorm -> SDPA (ZERO [B, T, 3C] QKV HBM across M >= 16!)
         if (
             is_inference
             and self.fuse_ops
             and x_q.is_cuda
-            and M > 256
+            and M >= 16
             and hasattr(self.c_attn, "can_fuse_c_attn")
             and self.c_attn.can_fuse_c_attn(M, self.n_head)
         ):
@@ -397,21 +448,63 @@ class AcceleratedMLP(nn.Module):
         self.c_proj = _convert_core_linear(mlp.c_proj, cfg, resolved_mode)
         self.fuse_ops = cfg.fuse_ops
 
-    def _can_use_fp8_g128_mlp(self, M: int, device: torch.device) -> bool:
-        return (
+    def _can_use_fp8_g128_mlp(self, M: int, device: torch.device, *, adjoint: bool = False) -> bool:
+        if not (
             self.fuse_ops
             and device.type == "cuda"
-            and M > 256
-            and isinstance(self.c_fc, FastFp8W8A8Linear)
-            and isinstance(self.c_proj, FastFp8W8A8Linear)
-            and self.c_fc.block_size is None
-            and self.c_proj.block_size is None
+            and _get_cc(device) >= (8, 9)
+            and M >= 16
             and self.c_fc.bias is None
             and self.c_proj.bias is None
             and (self.c_fc.out_features % 128 == 0)
             and self.c_fc.in_features >= 64
             and self.c_proj.out_features >= 64
-        )
+        ):
+            return False
+        # At M > 256 NT on SM 8.9+, cuBLASLt FP8 (475-532 TOPS) beats Triton g128 FP8 by ~8-20%!
+        # Keep Triton g128 FP8 for 16 <= M <= 256 (fused Split-K epilogues) and zero-W^T adjoint!
+        if M > 256 and not adjoint:
+            return False
+        if (
+            isinstance(self.c_fc, FastFp8W8A8Linear)
+            and isinstance(self.c_proj, FastFp8W8A8Linear)
+            and self.c_fc.block_size is None
+            and self.c_proj.block_size is None
+        ):
+            return True
+        if (
+            isinstance(self.c_fc, FastW4A8Linear)
+            and isinstance(self.c_proj, FastW4A8Linear)
+            and self.c_fc._is_nvfp4
+            and self.c_proj._is_nvfp4
+        ):
+            return True
+        return False
+
+    def _can_use_int8_g128_mlp(self, M: int, device: torch.device) -> bool:
+        if not (
+            self.fuse_ops
+            and device.type == "cuda"
+            and _get_cc(device) >= (8, 0)
+            and M >= 16
+            and self.c_fc.bias is None
+            and self.c_proj.bias is None
+            and (self.c_fc.out_features % 128 == 0)
+            and self.c_fc.in_features >= 64
+            and self.c_proj.out_features >= 64
+        ):
+            return False
+        if isinstance(self.c_fc, FastInt8W8A8Linear) and isinstance(self.c_proj, FastInt8W8A8Linear):
+            return True
+        if (
+            isinstance(self.c_fc, FastW4A8Linear)
+            and isinstance(self.c_proj, FastW4A8Linear)
+            and (self.c_fc.signed_packing or self.c_fc._is_nvfp4)
+            and (self.c_proj.signed_packing or self.c_proj._is_nvfp4)
+            and not (self.c_fc._is_nvfp4 and M > 256 and _get_cc(device) >= (8, 9))
+        ):
+            return True
+        return False
 
     def _can_use_int8_fp8_out_mlp(self, M: int, device: torch.device) -> bool:
         return (
@@ -433,7 +526,7 @@ class AcceleratedMLP(nn.Module):
         res: Optional[torch.Tensor] = None,
         gate: Optional[torch.Tensor] = None,
     ) -> torch.Tensor:
-        proj_qkind = _linear_quant_kind(self.c_proj) if self.fuse_ops else None
+        proj_qkind = _linear_quant_kind(self.c_proj, h.shape[0] * h.shape[1]) if self.fuse_ops else None
         if proj_qkind is not None and not (torch.is_grad_enabled() and h.requires_grad):
             q_h, s_h = fused_gelu_quant(h, quant=proj_qkind)
             return self.c_proj.forward_prequant(q_h, s_h, out_dtype=h.dtype, res=res, gate=gate, seq_len=h.shape[1])
@@ -455,12 +548,16 @@ class AcceleratedMLP(nn.Module):
         M = B * T
         is_inference = not (torch.is_grad_enabled() and (x_q.requires_grad or (res is not None and res.requires_grad)))
         if is_inference:
-            # v4 FP8 Group-128 fused MLP (c_fc+GELU+g128_quant -> c_proj_g128, zero BF16 fc_out!)
+            # v5 FP8 Group-128 fused MLP (M <= 256; M > 256 NT uses 532 TOPS cuBLASLt below!)
             if self._can_use_fp8_g128_mlp(M, x_q.device):
                 q_g, s_g, _ = self.c_fc.forward_cfc_gelu_g128(x_q, x_scale, save_fp8=False)
                 return self.c_proj.forward_g128(q_g, s_g, out_dtype=out_dtype, res=res, gate=gate, seq_len=T)
-            # v4 INT8/W4A8 zero-BF16-roundtrip MLP on SM 8.9+ (c_fc+GELU->FP8 -> INT8 row quant -> c_proj)
-            if _linear_quant_kind(self.c_proj) == "int8" and self._can_use_int8_fp8_out_mlp(M, x_q.device):
+            # v5 INT8/W4A8 Group-128 fused MLP (SM 8.0+, works for M >= 16, zero BF16/FP8 roundtrip!)
+            if _linear_quant_kind(self.c_proj, M) == "int8" and self._can_use_int8_g128_mlp(M, x_q.device):
+                q_g, s_g, _ = self.c_fc.forward_cfc_gelu_g128(x_q, x_scale, save_fc_kind=None)
+                return self.c_proj.forward_g128(q_g, s_g, out_dtype=out_dtype, res=res, gate=gate, seq_len=T)
+            # Legacy v4 INT8/W4A8 zero-BF16-roundtrip MLP fallback
+            if _linear_quant_kind(self.c_proj, M) == "int8" and self._can_use_int8_fp8_out_mlp(M, x_q.device):
                 gelu_fp8 = self.c_fc.forward_fp8_out(x_q, x_scale, apply_gelu=True)
                 q_g, s_g = fused_fp8_to_int8_row_quant(gelu_fp8)
                 return self.c_proj.forward_prequant(q_g, s_g, out_dtype=out_dtype, res=res, gate=gate, seq_len=T)
@@ -523,7 +620,21 @@ class AcceleratedBlock(nn.Module):
         self.zero_weight_transpose = bool(cfg.zero_weight_transpose or cfg.low_memory)
         self.save_fp8_activations = cfg.save_fp8_activations
         self.activation_checkpointing = bool(cfg.activation_checkpointing)
+        self.quantized_attn_bwd = cfg.quantized_attn_bwd
         self._qkv_free_safe: Optional[bool] = None
+
+    def _use_quantized_attn_bwd(self, x: torch.Tensor, T: int, D: int) -> bool:
+        mode = self.quantized_attn_bwd
+        if mode in ("never", "none", "off", False):
+            return False
+        if not x.is_cuda or T < 256 or D not in (64, 128):
+            return False
+        return _get_cc(x.device) >= (8, 0)
+
+    def _use_g128_int8_adjoint(self, device: torch.device, C: int) -> bool:
+        # Rowwise SmoothQuant INT8 adjoint already achieves 0.9994 grad_cos on Theta while being
+        # ~35% faster and 1.0 GiB leaner than g128 NN adjoint; keep g128 INT8 for NT paths!
+        return False
 
     def _can_use_qkv_free_bwd(self) -> bool:
         if self._qkv_free_safe is None:
@@ -559,24 +670,24 @@ class AcceleratedBlock(nn.Module):
             return False
         return True
 
-    def _prequant_kind(self) -> Optional[str]:
+    def _prequant_kind(self, M: Optional[int] = None) -> Optional[str]:
         if not self.fuse_ops:
             return None
-        k1 = _linear_quant_kind(self.attn.c_attn)
-        k2 = _linear_quant_kind(self.attn.c_proj)
-        k3 = _linear_quant_kind(self.mlp.c_fc)
-        k4 = _linear_quant_kind(self.mlp.c_proj)
+        k1 = _linear_quant_kind(self.attn.c_attn, M)
+        k2 = _linear_quant_kind(self.attn.c_proj, M)
+        k3 = _linear_quant_kind(self.mlp.c_fc, M)
+        k4 = _linear_quant_kind(self.mlp.c_proj, M)
         if k1 is not None and k1 == k2 == k3 == k4:
             return k1
         return None
 
-    def _bwd_quant_kind(self) -> Optional[str]:
+    def _bwd_quant_kind(self, M: Optional[int] = None) -> Optional[str]:
         if not self.fuse_ops:
             return None
-        k1 = _linear_bwd_quant_kind(self.attn.c_attn)
-        k2 = _linear_bwd_quant_kind(self.attn.c_proj)
-        k3 = _linear_bwd_quant_kind(self.mlp.c_fc)
-        k4 = _linear_bwd_quant_kind(self.mlp.c_proj)
+        k1 = _linear_bwd_quant_kind(self.attn.c_attn, M)
+        k2 = _linear_bwd_quant_kind(self.attn.c_proj, M)
+        k3 = _linear_bwd_quant_kind(self.mlp.c_fc, M)
+        k4 = _linear_bwd_quant_kind(self.mlp.c_proj, M)
         if k1 is not None and k1 == k2 == k3 == k4:
             return k1
         return None
@@ -588,7 +699,8 @@ class AcceleratedBlock(nn.Module):
         return False
 
     def _can_use_fused_inference(self, x: torch.Tensor, condition: Optional[torch.Tensor]) -> Optional[str]:
-        qkind = self._prequant_kind()
+        M = x.shape[0] * x.shape[1] if x.ndim >= 2 else x.shape[0]
+        qkind = self._prequant_kind(M)
         if qkind is None:
             return None
         if torch.is_grad_enabled():
@@ -603,8 +715,9 @@ class AcceleratedBlock(nn.Module):
             return False
         if condition is not None and condition.requires_grad:
             return False
-        qk_fwd = self._prequant_kind()
-        qk_bwd = self._bwd_quant_kind()
+        M = x.shape[0] * x.shape[1] if x.ndim >= 2 else x.shape[0]
+        qk_fwd = self._prequant_kind(M)
+        qk_bwd = self._bwd_quant_kind(M)
         if qk_fwd is None or qk_bwd is None or qk_fwd != qk_bwd:
             return False
         hs = self.attn.n_embd // self.attn.n_head
@@ -662,17 +775,17 @@ class AcceleratedBlock(nn.Module):
         checkpoint: Optional[bool] = None,
     ) -> tuple[torch.Tensor, dict[str, Any]]:
         """Explicit fused forward saving minimal activations for ``backward_explicit`` (no autograd nodes)."""
-        qkind = self._prequant_kind()
-        assert qkind is not None
         B, T, C = x.shape
         M = B * T
+        qkind = self._prequant_kind(M)
+        assert qkind is not None
         dtype = x.dtype
         hs = C // self.attn.n_head
         attn_backend = _fused_attn_backend(x, hs)
         assert attn_backend is not None, f"Unsupported attention backend for dtype={dtype}, head_dim={hs}"
         use_ckpt = self.activation_checkpointing if checkpoint is None else checkpoint
         can_fuse_ca = (
-            M > 256
+            M >= 16
             and hasattr(self.attn.c_attn, "can_fuse_c_attn")
             and self.attn.c_attn.can_fuse_c_attn(M, self.attn.n_head)
         )
@@ -730,6 +843,9 @@ class AcceleratedBlock(nn.Module):
             )
             if qkind == "fp8" and self.mlp._can_use_fp8_g128_mlp(M, x.device):
                 q_g, s_g, _ = self.mlp.c_fc.forward_cfc_gelu_g128(q2, s2, save_fp8=False)
+                x_out = self.mlp.c_proj.forward_g128(q_g, s_g, out_dtype=dtype, res=x_mid, gate=gate_2, seq_len=T)
+            elif qkind == "int8" and self.mlp._can_use_int8_g128_mlp(M, x.device):
+                q_g, s_g, _ = self.mlp.c_fc.forward_cfc_gelu_g128(q2, s2, save_fc_kind=None)
                 x_out = self.mlp.c_proj.forward_g128(q_g, s_g, out_dtype=dtype, res=x_mid, gate=gate_2, seq_len=T)
             elif qkind == "int8" and self.mlp._can_use_int8_fp8_out_mlp(M, x.device):
                 gelu_fp8 = self.mlp.c_fc.forward_fp8_out(q2, s2, apply_gelu=True)
@@ -825,9 +941,14 @@ class AcceleratedBlock(nn.Module):
             save_stats=True,
         )
         use_fp8_fc = self._use_fp8_fc_out(x)
+        use_i8_fc = self._use_int8_fixed_fc_out(x)
         if qkind == "fp8" and use_fp8_fc and self.mlp._can_use_fp8_g128_mlp(M, x.device):
             q_g, s_g, fc_out_saved = self.mlp.c_fc.forward_cfc_gelu_g128(q2, s2, save_fp8=True)
             fc_out_kind = "fp8"
+            x_out = self.mlp.c_proj.forward_g128(q_g, s_g, out_dtype=dtype, res=x_mid, gate=gate_2, seq_len=T)
+        elif qkind == "int8" and (use_fp8_fc or use_i8_fc) and self.mlp._can_use_int8_g128_mlp(M, x.device):
+            fc_out_kind = "fp8" if use_fp8_fc else "int8_fixed"
+            q_g, s_g, fc_out_saved = self.mlp.c_fc.forward_cfc_gelu_g128(q2, s2, save_fc_kind=fc_out_kind)
             x_out = self.mlp.c_proj.forward_g128(q_g, s_g, out_dtype=dtype, res=x_mid, gate=gate_2, seq_len=T)
         elif qkind == "int8" and use_fp8_fc and self.mlp._can_use_int8_fp8_out_mlp(M, x.device):
             fc_out_fp8 = self.mlp.c_fc.forward_fp8_out(q2, s2, apply_gelu=False)
@@ -841,7 +962,7 @@ class AcceleratedBlock(nn.Module):
                 q_g, s_g, fc_out_saved = fused_gelu_quant_save_fp8(fc_out, quant=qkind)
                 del fc_out
                 fc_out_kind = "fp8"
-            elif self._use_int8_fixed_fc_out(x):
+            elif use_i8_fc:
                 q_g, s_g, fc_out_saved = fused_gelu_quant_save_int8_fixed(fc_out, quant=qkind)
                 del fc_out
                 fc_out_kind = "int8_fixed"
@@ -922,69 +1043,117 @@ class AcceleratedBlock(nn.Module):
         H = self.attn.n_head
         D = C // H
         use_adjoint = self._use_adjoint_bwd()
+        use_g128_i8_adj = self._use_g128_int8_adjoint(dx_out.device, C)
         fc_out_kind = saved.get("fc_out_kind", "fp8" if saved["fc_out"].dtype == torch.float8_e4m3fn else "bf16")
 
-        # 1. MLP backward: consume prequant_dx_out if fused across inter-block boundary!
-        if prequant_dx_out is not None:
-            q_dm, s_dm = prequant_dx_out
-        elif use_adjoint:
-            q_dm, s_dm = fused_mul_gate_quant_v3(
-                dx_out, saved["gate_2"], quant=qkind, w_scale=_per_channel_w_scale(self.mlp.c_proj)
+        # 1. MLP backward: consume prequant_dx_out if fused across inter-block boundary (or g128 INT8 adjoint)!
+        if use_g128_i8_adj and fc_out_kind in ("fp8", "int8_fixed") and self.mlp._can_use_int8_g128_mlp(M, dx_out.device):
+            q_dm, s_dm = fused_row_to_g128_int8_quant(
+                dx_out, gate=saved["gate_2"], w_scale=_per_channel_w_scale(self.mlp.c_proj), seq_len=T
             )
-        else:
-            q_dm, s_dm = fused_mul_gate_quant(dx_out, saved["gate_2"], quant=qkind)
-
-        if qkind == "fp8" and fc_out_kind == "fp8" and self.mlp._can_use_fp8_g128_mlp(M, dx_out.device):
-            ws_fc = _per_channel_w_scale(self.mlp.c_fc) if use_adjoint else None
+            ws_fc = _per_channel_w_scale(self.mlp.c_fc)
             q_dfc, s_dfc = self.mlp.c_proj.backward_cproj_gelu_bwd_g128(
-                q_dm, s_dm, saved["fc_out"], w_scale_next=ws_fc, adjoint=use_adjoint
+                q_dm, s_dm, saved["fc_out"], fc_out_kind=fc_out_kind, w_scale_next=ws_fc, adjoint=True, g128_in=True
             )
-            d_h2 = self.mlp.c_fc.backward_g128(q_dfc, s_dfc, out_dtype=dtype, adjoint=use_adjoint)
+            d_h2 = self.mlp.c_fc.backward_g128(q_dfc, s_dfc, out_dtype=dtype, adjoint=True)
         else:
-            if use_adjoint:
-                d_gelu_out = self.mlp.c_proj.backward_prequant_adjoint(q_dm, s_dm, out_dtype=dtype)
-                ws_fc = _per_channel_w_scale(self.mlp.c_fc)
-            else:
-                d_gelu_out = self.mlp.c_proj.backward_prequant(q_dm, s_dm, out_dtype=dtype)
-                ws_fc = None
-            if fc_out_kind == "int8_fixed":
-                q_dfc, s_dfc = fused_gelu_bwd_quant_from_int8_fixed(
-                    d_gelu_out, saved["fc_out"], quant=qkind, w_scale=ws_fc
+            if prequant_dx_out is not None:
+                q_dm, s_dm = prequant_dx_out
+            elif use_adjoint:
+                q_dm, s_dm = fused_mul_gate_quant_v3(
+                    dx_out, saved["gate_2"], quant=qkind, w_scale=_per_channel_w_scale(self.mlp.c_proj)
                 )
             else:
-                q_dfc, s_dfc = fused_gelu_bwd_quant_v3(
-                    d_gelu_out, saved["fc_out"], quant=qkind, w_scale=ws_fc
-                )
-            if use_adjoint:
-                d_h2 = self.mlp.c_fc.backward_prequant_adjoint(q_dfc, s_dfc, out_dtype=dtype)
-            else:
-                d_h2 = self.mlp.c_fc.backward_prequant(q_dfc, s_dfc, out_dtype=dtype)
+                q_dm, s_dm = fused_mul_gate_quant(dx_out, saved["gate_2"], quant=qkind)
 
-        # 2 + 3. v4 Intra-block fusion: LN2/AdaLN bwd + dx_out residual add + (dx_mid * gate_1 [* ws] -> quant)!
+            if qkind == "fp8" and fc_out_kind == "fp8" and self.mlp._can_use_fp8_g128_mlp(M, dx_out.device, adjoint=use_adjoint):
+                ws_fc = _per_channel_w_scale(self.mlp.c_fc) if use_adjoint else None
+                q_dfc, s_dfc = self.mlp.c_proj.backward_cproj_gelu_bwd_g128(
+                    q_dm, s_dm, saved["fc_out"], w_scale_next=ws_fc, adjoint=use_adjoint
+                )
+                d_h2 = self.mlp.c_fc.backward_g128(q_dfc, s_dfc, out_dtype=dtype, adjoint=use_adjoint)
+            elif (
+                qkind == "int8"
+                and (not use_adjoint)
+                and fc_out_kind in ("fp8", "int8_fixed")
+                and self.mlp._can_use_int8_g128_mlp(M, dx_out.device)
+            ):
+                q_dfc, s_dfc = self.mlp.c_proj.backward_cproj_gelu_bwd_g128(
+                    q_dm, s_dm, saved["fc_out"], fc_out_kind=fc_out_kind, w_scale_next=None, adjoint=False
+                )
+                d_h2 = self.mlp.c_fc.backward_g128(q_dfc, s_dfc, out_dtype=dtype, adjoint=False)
+            else:
+                if use_adjoint:
+                    d_gelu_out = self.mlp.c_proj.backward_prequant_adjoint(q_dm, s_dm, out_dtype=dtype)
+                    ws_fc = _per_channel_w_scale(self.mlp.c_fc)
+                else:
+                    d_gelu_out = self.mlp.c_proj.backward_prequant(q_dm, s_dm, out_dtype=dtype)
+                    ws_fc = None
+                if fc_out_kind == "int8_fixed":
+                    q_dfc, s_dfc = fused_gelu_bwd_quant_from_int8_fixed(
+                        d_gelu_out, saved["fc_out"], quant=qkind, w_scale=ws_fc
+                    )
+                else:
+                    q_dfc, s_dfc = fused_gelu_bwd_quant_v3(
+                        d_gelu_out, saved["fc_out"], quant=qkind, w_scale=ws_fc
+                    )
+                if use_adjoint:
+                    d_h2 = self.mlp.c_fc.backward_prequant_adjoint(q_dfc, s_dfc, out_dtype=dtype)
+                else:
+                    d_h2 = self.mlp.c_fc.backward_prequant(q_dfc, s_dfc, out_dtype=dtype)
+
+        # 2 + 3. v5 Intra-block fusion: LN2/AdaLN bwd + dx_out residual add + attn.c_proj bwd!
         ws_ap = _per_channel_w_scale(self.attn.c_proj) if use_adjoint else None
-        dx_mid, q_da, s_da = fused_adaln_ln_bwd_add_mul_gate_quant(
-            d_h2,
-            saved["x_mid"],
-            saved["mean2"],
-            saved["rstd2"],
-            weight=getattr(self.ln_2, "weight", None),
-            scale=saved["scale_2"],
-            dx_res=dx_out,
-            next_gate=saved["gate_1"],
-            next_w_scale=ws_ap,
-            quant=qkind,
-        )
-        if use_adjoint:
-            d_attn_bhtd = self.attn.c_proj.backward_prequant_adjoint(
-                q_da, s_da, out_dtype=dtype, out_bhtd=(B, H, T, D)
+        if use_g128_i8_adj:
+            dx_mid = fused_adaln_ln_bwd_add(
+                d_h2,
+                saved["x_mid"],
+                saved["mean2"],
+                saved["rstd2"],
+                weight=getattr(self.ln_2, "weight", None),
+                scale=saved["scale_2"],
+                dx_res=dx_out,
+            )
+            q_da, s_da = fused_row_to_g128_int8_quant(dx_mid, gate=saved["gate_1"], w_scale=ws_ap, seq_len=T)
+            d_attn_bhtd = self.attn.c_proj.backward_g128(
+                q_da, s_da, out_dtype=dtype, adjoint=True, out_bhtd=(B, H, T, D)
             )
         else:
-            d_attn_bhtd = self.attn.c_proj.backward_prequant(
-                q_da, s_da, out_dtype=dtype, out_bhtd=(B, H, T, D)
+            dx_mid, q_da, s_da = fused_adaln_ln_bwd_add_mul_gate_quant(
+                d_h2,
+                saved["x_mid"],
+                saved["mean2"],
+                saved["rstd2"],
+                weight=getattr(self.ln_2, "weight", None),
+                scale=saved["scale_2"],
+                dx_res=dx_out,
+                next_gate=saved["gate_1"],
+                next_w_scale=ws_ap,
+                quant=qkind,
             )
+            if use_adjoint:
+                d_attn_bhtd = self.attn.c_proj.backward_prequant_adjoint(
+                    q_da, s_da, out_dtype=dtype, out_bhtd=(B, H, T, D)
+                )
+            else:
+                d_attn_bhtd = self.attn.c_proj.backward_prequant(
+                    q_da, s_da, out_dtype=dtype, out_bhtd=(B, H, T, D)
+                )
 
-        # 4. Direct C++ FlashAttention-2 (SM80+) or EfficientAttention (SM75) backward (exact!)
-        if saved.get("attn_backend", "flash") == "flash":
+        # 4. v5 Quantized FlashAttention-2 backward (SM 8.0+ T >= 256) or exact FA2 / EfficientAttention bwd
+        if saved.get("attn_backend", "flash") == "flash" and self._use_quantized_attn_bwd(dx_out, T, D):
+            qmode = self.quantized_attn_bwd
+            use_fp8_attn = (qmode == "fp8") or (qmode == "auto" and _get_cc(dx_out.device) >= (8, 9))
+            dq, dk, dv = fused_sage_attention_v5_bwd(
+                d_attn_bhtd,
+                saved["q"],
+                saved["k"],
+                saved["v"],
+                saved["attn_out"],
+                saved["lse"],
+                use_fp8=use_fp8_attn,
+            )
+        elif saved.get("attn_backend", "flash") == "flash":
             dq, dk, dv = torch.ops.aten._scaled_dot_product_flash_attention_backward(
                 d_attn_bhtd,
                 saved["q"],
@@ -1017,38 +1186,59 @@ class AcceleratedBlock(nn.Module):
                 False,
             )
 
-        # 5. Fused QK-RMSNorm bwd (qkv-free!) + dQ/dK/dV concat + rowwise quant -> c_attn bwd
+        # 5. Fused QK-RMSNorm bwd (qkv-free!) + dQ/dK/dV concat + quant -> c_attn bwd
         ws_ca = _per_channel_w_scale(self.attn.c_attn) if use_adjoint else None
-        if saved["qkv"] is not None and ws_ca is None:
-            q_dqkv, s_dqkv = fused_qk_rmsnorm_bwd_dqkv_quant(
-                dq,
-                dk,
-                dv,
-                saved["qkv"],
-                self.attn.q_norm.weight,
-                self.attn.k_norm.weight,
-                saved["q_rstd"],
-                saved["k_rstd"],
-                quant=qkind,
-            )
+        if use_g128_i8_adj:
+            # Recover exact dQKV in BF16 via QK-RMSNorm backward -> Group-128 INT8 quant with w_scale -> g128 adjoint!
+            dq_f = dq.float()
+            dk_f = dk.float()
+            q_hat = saved["q"].float() / self.attn.q_norm.weight.float()
+            k_hat = saved["k"].float() / self.attn.k_norm.weight.float()
+            dq_w = dq_f * self.attn.q_norm.weight.float()
+            dk_w = dk_f * self.attn.k_norm.weight.float()
+            dq_in = (dq_w - q_hat * (dq_w * q_hat).mean(dim=-1, keepdim=True)) * saved["q_rstd"].unsqueeze(-1)
+            dk_in = (dk_w - k_hat * (dk_w * k_hat).mean(dim=-1, keepdim=True)) * saved["k_rstd"].unsqueeze(-1)
+            dqkv = torch.cat(
+                (
+                    dq_in.transpose(1, 2).reshape(B, T, C),
+                    dk_in.transpose(1, 2).reshape(B, T, C),
+                    dv.float().transpose(1, 2).reshape(B, T, C),
+                ),
+                dim=-1,
+            ).to(dtype)
+            q_dqkv, s_dqkv = fused_row_to_g128_int8_quant(dqkv, w_scale=ws_ca)
+            d_h1 = self.attn.c_attn.backward_g128(q_dqkv, s_dqkv, out_dtype=dtype, adjoint=True)
         else:
-            q_dqkv, s_dqkv = fused_qk_rmsnorm_bwd_dqkv_quant_from_qk(
-                dq,
-                dk,
-                dv,
-                saved["q"],
-                saved["k"],
-                self.attn.q_norm.weight,
-                self.attn.k_norm.weight,
-                saved["q_rstd"],
-                saved["k_rstd"],
-                quant=qkind,
-                w_scale=ws_ca,
-            )
-        if use_adjoint:
-            d_h1 = self.attn.c_attn.backward_prequant_adjoint(q_dqkv, s_dqkv, out_dtype=dtype)
-        else:
-            d_h1 = self.attn.c_attn.backward_prequant(q_dqkv, s_dqkv, out_dtype=dtype)
+            if saved["qkv"] is not None and ws_ca is None:
+                q_dqkv, s_dqkv = fused_qk_rmsnorm_bwd_dqkv_quant(
+                    dq,
+                    dk,
+                    dv,
+                    saved["qkv"],
+                    self.attn.q_norm.weight,
+                    self.attn.k_norm.weight,
+                    saved["q_rstd"],
+                    saved["k_rstd"],
+                    quant=qkind,
+                )
+            else:
+                q_dqkv, s_dqkv = fused_qk_rmsnorm_bwd_dqkv_quant_from_qk(
+                    dq,
+                    dk,
+                    dv,
+                    saved["q"],
+                    saved["k"],
+                    self.attn.q_norm.weight,
+                    self.attn.k_norm.weight,
+                    saved["q_rstd"],
+                    saved["k_rstd"],
+                    quant=qkind,
+                    w_scale=ws_ca,
+                )
+            if use_adjoint:
+                d_h1 = self.attn.c_attn.backward_prequant_adjoint(q_dqkv, s_dqkv, out_dtype=dtype)
+            else:
+                d_h1 = self.attn.c_attn.backward_prequant(q_dqkv, s_dqkv, out_dtype=dtype)
 
         # 6. Fused LN1/AdaLN bwd + dx_mid add (optionally fusing prev block's mul_gate_quant!)
         if return_prequant_next:
@@ -1322,7 +1512,7 @@ class GraphedThetaDecoder:
             n_blocks = len(self.blocks)
             prequant_next: Optional[tuple[torch.Tensor, torch.Tensor]] = None
             if isinstance(ln_f, nn.LayerNorm):
-                if n_blocks > 0:
+                if n_blocks > 0 and not self.blocks[-1]._use_g128_int8_adjoint(dx.device, dx.shape[-1]):
                     last_blk = self.blocks[-1]
                     last_sv = saved_blocks[-1]
                     last_ws = _per_channel_w_scale(last_blk.mlp.c_proj) if last_blk._use_adjoint_bwd() else None
@@ -1356,7 +1546,7 @@ class GraphedThetaDecoder:
                 if i > 0:
                     prev_blk = self.blocks[i - 1]
                     prev_sv = saved_blocks[i - 1]
-                    if prev_sv["qkind"] == sv["qkind"]:
+                    if prev_sv["qkind"] == sv["qkind"] and not prev_blk._use_g128_int8_adjoint(dx.device, dx.shape[-1]):
                         prev_ws = _per_channel_w_scale(prev_blk.mlp.c_proj) if prev_blk._use_adjoint_bwd() else None
                         dx, prequant_next = blk.backward_explicit(
                             dx,
@@ -1376,7 +1566,8 @@ class GraphedThetaDecoder:
     def _run_inf_explicit(self, z_in: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             x = _linear_add_pos(z_in, self.in_w, self.in_b, self.pos_emb_const)
-            qkind = self.blocks[0]._prequant_kind()
+            M_inf = x.shape[0] * x.shape[1]
+            qkind = self.blocks[0]._prequant_kind(M_inf)
             assert qkind is not None
             for blk, adaln_chunks in zip(self.blocks, self.block_adalns):
                 x = blk.forward_inference_with_adaln(x, *adaln_chunks, qkind=qkind)
@@ -1418,7 +1609,10 @@ class GraphedThetaDecoder:
                 _ = self._run_bwd_explicit(self.dout_static, sv, xp, mf, rf)
                 if self.capture_inf:
                     _ = self._run_inf_explicit(self.z_static)
+                del out, sv, xp, mf, rf
         torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
 
         # Use a shared memory pool between fwd and bwd so saved activations live at fixed addresses!
         pool = torch.cuda.graphs.graph_pool_handle()
@@ -1567,7 +1761,8 @@ class GraphedThetaEncoder:
     def _run_enc(self, tok_in: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
             x = _linear_add_pos(tok_in, self.in_w, self.in_b, self.pos_emb_const)
-            qkind = self.blocks[0]._prequant_kind()
+            M_enc = x.shape[0] * x.shape[1]
+            qkind = self.blocks[0]._prequant_kind(M_enc)
             assert qkind is not None
             for blk, adaln_chunks in zip(self.blocks, self.block_adalns):
                 x = blk.forward_inference_with_adaln(x, *adaln_chunks, qkind=qkind)
@@ -1601,6 +1796,8 @@ class GraphedThetaEncoder:
             for _ in range(2):
                 _ = self._run_enc(self.tok_static)
         torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
         pool = torch.cuda.graphs.graph_pool_handle()
         self._g_enc = torch.cuda.CUDAGraph()
         with torch.cuda.graph(self._g_enc, pool=pool, stream=s):
@@ -1708,8 +1905,11 @@ class GraphedThetaRefiner:
                 self._m_static.zero_()
                 self._v_static.zero_()
                 self._step_buf_i32.zero_()
-                _ = self._run_step()
+                err_tmp = self._run_step()
+                del err_tmp
         torch.cuda.current_stream(self.device).wait_stream(s)
+        torch.cuda.synchronize(self.device)
+        torch.cuda.empty_cache()
 
         self._z_f32_static.zero_()
         self._m_static.zero_()
@@ -1937,6 +2137,7 @@ def accelerate_theta(
     w4_group_size: int = 128,
     w4_signed_packing: bool = True,
     low_memory: bool = False,
+    quantized_attn_bwd: str = "auto",
     config: Optional[KernelConfig] = None,
 ) -> Any:
     """Accelerate a Theta ``WeightSpacePipeline`` or ``ThetaModel`` in-place with fused kernels."""
@@ -1958,6 +2159,7 @@ def accelerate_theta(
             w4_group_size=w4_group_size,
             w4_signed_packing=w4_signed_packing,
             low_memory=low_memory,
+            quantized_attn_bwd=quantized_attn_bwd,
         )
     )
     autoencoder = _extract_autoencoder(pipeline)
@@ -1981,6 +2183,7 @@ def accelerate_theta(
         w4_group_size=cfg.w4_group_size,
         w4_signed_packing=cfg.w4_signed_packing,
         low_memory=cfg.low_memory,
+        quantized_attn_bwd=cfg.quantized_attn_bwd,
     )
 
     for side in (autoencoder.encoder, autoencoder.decoder):

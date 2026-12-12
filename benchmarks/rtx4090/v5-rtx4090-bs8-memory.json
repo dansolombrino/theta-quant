@@ -1,0 +1,83 @@
+{
+  "gpu_name": "NVIDIA GeForce RTX 4090",
+  "compute_capability": "8.9",
+  "profile": "rtx4090-v5-bs8",
+  "backbones": {
+    "theta-3B": {
+      "int8-v5": {
+        "variant": "int8-v5",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 512.1,
+        "ref_vram_gib": 16.79,
+        "ref10_refiner_ms": 500.9,
+        "ref10_refiner_vram_gib": 17.18
+      },
+      "int8-v5-lowmem": {
+        "variant": "int8-v5-lowmem",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 577.8,
+        "ref_vram_gib": 15.8,
+        "ref10_x": 0.89,
+        "ref_out_cos": 1.00074,
+        "ref_grad_cos": 0.99863,
+        "ref10_refiner_ms": 566.8,
+        "ref10_refiner_vram_gib": 16.07,
+        "ref10_refiner_x": 0.9
+      },
+      "int8-v5-ckpt": {
+        "variant": "int8-v5-ckpt",
+        "repo": "dansolombrino/theta-3B-int8-w8a8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 796.7,
+        "ref_vram_gib": 7.17,
+        "ref10_x": 0.64,
+        "ref_out_cos": 1.00071,
+        "ref_grad_cos": 0.99837,
+        "ref10_refiner_ms": 787.5,
+        "ref10_refiner_vram_gib": 7.57,
+        "ref10_refiner_x": 0.65
+      },
+      "fp8-v5-sm89": {
+        "variant": "fp8-v5-sm89",
+        "repo": "dansolombrino/theta-3B-fp8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 511.8,
+        "ref_vram_gib": 17.15,
+        "ref10_x": 1.0,
+        "ref_out_cos": 1.00013,
+        "ref_grad_cos": 0.99718,
+        "ref10_refiner_ms": 496.5,
+        "ref10_refiner_vram_gib": 17.54,
+        "ref10_refiner_x": 1.03
+      },
+      "fp8-v5-lowmem": {
+        "variant": "fp8-v5-lowmem",
+        "repo": "dansolombrino/theta-3B-fp8",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 583.7,
+        "ref_vram_gib": 15.42,
+        "ref10_x": 0.88,
+        "ref_out_cos": 1.00011,
+        "ref_grad_cos": 0.99731,
+        "ref10_refiner_ms": 569.8,
+        "ref10_refiner_vram_gib": 15.69,
+        "ref10_refiner_x": 0.9
+      },
+      "nvfp4-v5-native": {
+        "variant": "nvfp4-v5-native",
+        "repo": "dansolombrino/theta-3B-nvfp4",
+        "dtype": "torch.bfloat16",
+        "ref10_ms": 515.9,
+        "ref_vram_gib": 14.41,
+        "ref10_x": 0.99,
+        "ref_out_cos": 0.9992,
+        "ref_grad_cos": 0.99421,
+        "ref10_refiner_ms": 502.1,
+        "ref10_refiner_vram_gib": 14.8,
+        "ref10_refiner_x": 1.02
+      }
+    }
+  }
+}

@@ -1,9 +1,15 @@
 # theta-quant
 
-**Production quantization (`BF16`, `FP8`, SmoothQuant `INT8 W8A8`, AutoRound `W4A16`, `NVFP4`) and fused Triton + Tensor-Core inference, latent-refinement & latent-optimization kernels (`theta-kernels` v4) for [Weight Space Labs' Theta](https://weightspacelabs.ai/theta/) foundation models (`theta-3B`, `theta-1B`, `theta-200M`).**
+**Production quantization (`BF16`, `FP8`, SmoothQuant `INT8 W8A8`, AutoRound `W4A16`, `NVFP4`) and fused Triton + Tensor-Core inference, latent-refinement & latent-optimization kernels (`theta-kernels` v5) for [Weight Space Labs' Theta](https://weightspacelabs.ai/theta/) foundation models (`theta-3B`, `theta-1B`, `theta-200M`).**
 
 - **15 drop-in Hugging Face checkpoints** — every checkpoint loads directly with unmodified `wsl-theta`'s `WeightSpacePipeline.from_pretrained(...)` and supports `encode()`, `decode()`, differentiable 10-step latent refinement, and latent optimization.
 - **Up to 7.15× smaller disk footprint** — `theta-3B` shrinks from `13.07 GB` (FP32) to `3.36 GB` (FP8/INT8), `1.98 GB` (NVFP4), or `1.83 GB` (AutoRound INT4 W4A16).
+- **NEW in `theta-kernels` v5 (drop-in across all 15 existing checkpoints):**
+  - **Pure-Triton Quantized FlashAttention-2 Backward (`v5_attn.py`)** — 2-pass zero-atomic hybrid INT8 (`QK^T`, `dO V^T`) + Col-Major FP8 FP16-accum (`P^T dO`, `dS^T Q`, `dS K`) beats C++ CUTLASS FlashAttention-2 backward by **1.23–1.40×** (`cos ≥ 0.9992`, CUDA-graph safe), plus direct Group-128 quantized inference output (`out_quant="int8"|"fp8"`, zero BF16 roundtrip).
+  - **Group-128 INT8 MLP Fusion & 532 TOPS SM 8.9 FP8 cuBLASLt (`v5_mlp_gemm.py`)** — eliminates `[B, T, 4C]` BF16 HBM roundtrips and register-spilling `BLOCK_C=16384` GELU-backward kernels (**1.22×** faster INT8 MLP backward, **484 TOPS**), pushes SM 8.9 FP8 to **1.33× faster refinement (`496.0 ms/win`)** than v4 on identical `torch 2.14 / triton 3.8`, and elevates `int8-v5` 7-net Vision accuracy to **`60.28%` (`-0.11 pp` vs BF16, better than v4's `60.19%`)**.
+  - **1-Pass `NVFP4 → FP8` Scratch Unpack & Exact 4-Bit Row Scales** — cuts NVFP4 weight unpack error **3.0×** with zero extra VRAM, recovering **+0.27 pp** 7-net Vision accuracy (`59.73% → 60.00%`, GPT-2 NLL `6.48` matching exact BF16 dequant, fastest 7-net wall time `537.0 s`) and slashing `SmallCNN` latent-opt mean steps by **-660** (`4,773 → 4,113`).
+  - **Small-`M` (`lopt126`) Overhaul (`v5_smallm.py`)** — pre-scaled BF16 Split-K partials (2× less L2 traffic), fused `c_attn` QK-RMSNorm & MLP GELU Split-K epilogues, zero-`tl.trans` continuous-`F16_INNER` NVFP4 Split-K, and single-kernel fused shell+Adam & SmallCNN gather/scatter push `w4a16-v5-w4a8` under 5 ms/step (**`4.94 ms/step`, 6.35× BF16 / 7.09× FP32**, `12/12` seeds pass).
+  - **Non-Checkpointed `bs=8` (16k tokens/step) CUDA Graphs on 24 GB RTX 4090** — eliminating warmup pool leaks and duplicate refiner pools lets **all 5 non-checkpointed `theta-3B` variants** capture and run CUDA-graphed at `bs=8` (**`496.5 ms/win` `fp8-v5-sm89`, `500.9 ms/win` `int8-v5`, `502.1 ms/win` `nvfp4-v5-native` in `14.80 GiB`** — **1.34× faster** than v4's best graphed `bs=8`!).
 - **Up to 2.90× faster decode, 3.53× faster 7-net 10-step refinement (16.89× vs FP32), and 6.06× faster latent optimization vs BF16 on RTX 4090** — `theta-kernels` v4 combines single-Function fused block autograd (`~490 → 14` nodes on `theta-3B`), fused `c_attn → QK-RMSNorm`, pure-Triton SageAttention v4, overflow-proof SM 8.9 FP8→FP16-accum & Group-128 FP8 MLP kernels, non-atomic L2-resident Split-K GEMMs, and **full-step CUDA graphs** (`GraphedThetaRefiner` & `GraphedLatentOptStep`).
 - **4-bit checkpoints (`NVFP4` & `W4A16-AutoRound`) are now fast at runtime — even without Blackwell** — `load_theta_pipeline(..., native_nvfp4=True)` keeps NVFP4 weights compressed on load (`1.7–5.5 s`, `2.2 GB` VRAM) and runs bit-exact inline-PTX NVFP4 emulation on Ada, Ampere, and Turing (**2.71× decode / 3.42× 7-net refine / 4.97× latent-opt** on 4090); 1-pass signed W4A8 makes `w4a16-autoround` the **fastest end-to-end latent-opt variant on RTX 4090 (`6.06×` BF16, `5.18 ms/step`)**.
 - **Massive VRAM reductions across every GPU generation** — zero-`W^T` adjoint quantized backward, `qkv`-free QK-RMSNorm backward, 1-byte FP8/INT8 MLP activation storage, and CUDA-graph-compatible activation checkpointing fit `theta-3B` latent opt in **`1.34 GiB`** (`nvfp4-lowmem`), `bs=2` 10-step refinement in **`2.21 GiB`** (12 GB RTX 3080 Ti) / **`3.76–4.80 GiB`** (full model), and `bs=8` (16k tokens/step) in **`5.14 GiB`** graphed / **`14.54 GiB`** eager `nvfp4` on 24 GB 4090 (where BF16 OOMs `>23.5 GiB`).
@@ -111,13 +117,27 @@ Unlike autoregressive LLM decoding (`M = 1` token per step, memory-bandwidth bou
 
 ---
 
-## Benchmarks (`theta-kernels` v4)
+## Benchmarks (`theta-kernels` v5 & v4)
 
-All latency, peak VRAM, output cosine (`cos`), and autograd gradient cosine (`grad_cos`) measurements were collected on dedicated, idle GPUs using CUDA events (`window_size=2048`). Raw JSON outputs for v1–v4 are checked into [`benchmarks/`](benchmarks/).
+### 0. `theta-kernels` v5 Highlights (RTX 4090, `torch 2.14.1+cu126`, `triton 3.8.0`)
 
-> **Hardware note ([`gpu-unlock`](https://github.com/Zagitta/gpu-unlock)):** All Ampere and Ada GeForce benchmarks (**RTX 4090**, **RTX 3090 Ti**, **RTX 3090**, **RTX 3080 Ti**) were measured with the open-source [`Zagitta/gpu-unlock`](https://github.com/Zagitta/gpu-unlock) boot module active, lifting NVIDIA's consumer half-rate cap on FP16/BF16/TF32 FP32-accumulate Tensor Core MMA to workstation/datacenter rates (Turing **RTX 2080 Ti** was tested stock). Outputs are bit-identical (zero impact on accuracy, NLL, weight $R^2$, gradient/embedding cosine, latent-opt step counts, or VRAM), and INT8/FP8 Tensor Core GEMMs are unaffected. On stock (locked) GeForce cards, absolute BF16 latencies will be slower, making the reported quantized speedups over BF16 **conservative lower bounds**.
+Raw JSONs: [`v5-rtx4090-all-backbones.json`](benchmarks/rtx4090/v5-rtx4090-all-backbones.json), [`v5-rtx4090-bs8-memory.json`](benchmarks/rtx4090/v5-rtx4090-bs8-memory.json), [`benchmarks/recon/theta-3B-*-v5-*.json`](benchmarks/recon/), [`benchmarks/latent_opt/theta-3B-*-v5-*.json`](benchmarks/latent_opt/).
 
-### 1. Multi-Backbone RTX 4090 (`SM 8.9`, `batch_size=2`, Graphed)
+**Apples-to-apples `theta-3B` (`bs=2`, `T=2048`, identical `torch 2.14.1 / triton 3.8.0` environment):**
+
+| Variant (`theta-3B`) | v4 `dec_g` → **v5 `dec_g`** | v4 `ref10` → **v5 `ref10`** (Speedup) | `bs=8` Graphed `ref10` (VRAM) | 7-Net Vision (Step 0 → 10, ΔBF16) | 3-Seed `SmallCNN` `lopt` (Med Steps · ms/step) |
+|---|---:|---:|---:|---:|---:|
+| **`fp8-v5-sm89`** | `25.97 →` **`20.92 ms`** (`1.24×`) | `661.2 →` **`496.0 ms`** (**`1.33×`**) | **`496.5 ms`** (`17.54 GiB`, v4 OOM) | `55.13% → 60.00%` (`-0.39 pp`) | `4,100` · **`5.50 ms`** (**`5.71×`** BF16) |
+| **`fp8-v5-lowmem`** | `25.99 →` **`20.91 ms`** (`1.24×`) | `675.7 →` **`566.7 ms`** (**`1.19×`**) | **`569.8 ms`** (`15.69 GiB`, v4 OOM) | — | — |
+| **`int8-v5`** | `20.08 →` **`19.37 ms`** (`1.04×`) | `536.8 →` **`502.0 ms`** (**`1.07×`**) | **`500.9 ms`** (`17.18 GiB`, v4 OOM) | `54.95% →` **`60.28%`** (**`-0.11 pp`**) | `4,100` · **`5.52 ms`** (**`5.69×`** BF16) |
+| **`w4a16-v5-w4a8`** | `21.16 →` **`20.16 ms`** (`1.05×`) | `555.7 →` **`519.6 ms`** (**`1.07×`**) | — | — | `4,290` · **`4.94 ms`** (**`6.35×`** BF16) |
+| **`nvfp4-v5-native`** | `21.36 → 22.18 ms` *(3× lower err)* | `564.6 →` **`523.5 ms`** (**`1.08×`**) | **`502.1 ms`** (**`14.80 GiB`**, v4 OOM) | `53.69% →` **`60.00%`** (**`+0.27 pp` vs v4**) | **`3,910`** *(mean `4,113`, -660 vs v4)* · `6.60 ms` |
+
+*(Note: `v4-rtx4090-all-backbones.json` below was collected earlier on `torch 2.11 / triton 3.6`; the table above compares true `v4` vs `v5` head-to-head on identical `torch 2.14.1 / triton 3.8.0`.)*
+
+---
+
+### 1. Multi-Backbone RTX 4090 (`SM 8.9`, `batch_size=2`, Graphed — v4 Cross-GPU Baseline)
 
 Raw JSON: [`benchmarks/rtx4090/v4-rtx4090-all-backbones.json`](benchmarks/rtx4090/v4-rtx4090-all-backbones.json) (`ref10` via `GraphedThetaRefiner`; `lopt126` at `bs=1` with encoder offloaded).
 

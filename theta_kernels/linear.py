@@ -74,6 +74,26 @@ from .v4_ops import (
     unpack_w4_signed_to_int8,
     unpack_w4_signed_to_int8_transposed,
 )
+from .v5_mlp_gemm import (
+    compute_nvfp4_row_scale,
+    compute_w4_signed_row_scale,
+    fused_cfc_gelu_g128_fp8_v5,
+    fused_cfc_gelu_g128_int8,
+    fused_cproj_bwd_gelu_bwd_g128_fp8_v5,
+    fused_cproj_bwd_gelu_bwd_g128_int8,
+    fused_fp8_cublaslt_matmul,
+    fused_fp8_kpromote128_matmul,
+    fused_g128_fp8_matmul_v5,
+    fused_g128_int8_matmul,
+    unpack_nvfp4_to_fp8,
+    unpack_nvfp4_to_fp8_transposed,
+)
+from .v5_smallm import (
+    fused_fp8_splitk_v5,
+    fused_int8_splitk_v5,
+    fused_nvfp4_f16_splitk_v5,
+    fused_w4a8_splitk_v5,
+)
 
 
 def _is_sm89(device: torch.device) -> bool:
@@ -311,7 +331,7 @@ class FastInt8W8A8Linear(nn.Module):
         N = w_i8.shape[0]
         if x_i8.is_cuda and _get_cc(x_i8.device) >= (8, 0) and K >= 64 and N >= 64 and M >= 16:
             if M <= 256:
-                return fused_int8_splitk_l2_matmul(
+                return fused_int8_splitk_v5(
                     x_i8,
                     w_i8,
                     x_scale.reshape(-1),
@@ -366,7 +386,7 @@ class FastInt8W8A8Linear(nn.Module):
 
     def can_fuse_c_attn(self, M: int, H: int) -> bool:
         """Return True when fused ``c_attn`` + QK-RMSNorm / Sage prep is beneficial and supported."""
-        if self.bias is not None or M <= 256 or self.in_features < 64:
+        if self.bias is not None or M < 16 or self.in_features < 64:
             return False
         if self.weight_int8.is_cuda and _get_cc(self.weight_int8.device) < (8, 0):
             return False
@@ -391,22 +411,41 @@ class FastInt8W8A8Linear(nn.Module):
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
         """Fused ``c_attn`` INT8 GEMM + exact FP32 QK-RMSNorm writing contiguous ``[B, H, T, D]`` Q, K, V."""
         M = B * T
-        if self.bias is None and q_in.is_cuda and M > 256 and self.in_features >= 64:
-            return fused_c_attn_qk_rmsnorm(
-                q_in,
-                self.weight_int8,
-                s_in,
-                self.weight_scale,
-                q_norm_w,
-                k_norm_w,
-                B,
-                T,
-                H,
-                eps=eps,
-                quant="int8",
-                out_dtype=out_dtype,
-                save_rstd=save_rstd,
-            )
+        if self.bias is None and q_in.is_cuda and _get_cc(q_in.device) >= (8, 0) and self.in_features >= 64:
+            if 16 <= M <= 256:
+                x_2d = q_in.reshape(M, self.in_features)
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+                return fused_int8_splitk_v5(
+                    x_2d,
+                    self.weight_int8,
+                    s_in.reshape(-1),
+                    self.weight_scale,
+                    epilogue="c_attn_qk",
+                    out_dtype=out_dtype,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    B=B,
+                    H=H,
+                    eps=eps,
+                    save_rstd=save_rstd,
+                )
+            if M > 256:
+                return fused_c_attn_qk_rmsnorm(
+                    q_in,
+                    self.weight_int8,
+                    s_in,
+                    self.weight_scale,
+                    q_norm_w,
+                    k_norm_w,
+                    B,
+                    T,
+                    H,
+                    eps=eps,
+                    quant="int8",
+                    out_dtype=out_dtype,
+                    save_rstd=save_rstd,
+                )
         from .fast_ops import fused_qkv_qk_rmsnorm
 
         qkv = self.forward_prequant(q_in, s_in, out_dtype=out_dtype)
@@ -523,6 +562,180 @@ class FastInt8W8A8Linear(nn.Module):
             return dx
         return dx.view(*orig_shape[:-1], self.in_features)
 
+    def forward_cfc_gelu_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        save_fc_kind: Optional[str] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Fused INT8 ``c_fc`` GEMM + exact FP32 GELU + group-128 INT8 quant (+ optional 1-byte ``fc_out``)."""
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        M = x_2d.shape[0]
+        if x_2d.is_cuda and _get_cc(x_2d.device) >= (8, 0) and 16 <= M <= 256 and self.in_features >= 64:
+            q_g, s_g, fc_saved = fused_int8_splitk_v5(
+                x_2d,
+                self.weight_int8,
+                s_in.reshape(-1),
+                self.weight_scale,
+                bias=self.bias,
+                epilogue="cfc_gelu_g128",
+                save_fc=save_fc_kind,
+                out_quant="int8",
+            )
+        else:
+            q_g, s_g, fc_saved = fused_cfc_gelu_g128_int8(
+                x_2d,
+                self.weight_int8,
+                s_in.reshape(-1),
+                self.weight_scale,
+                bias=self.bias,
+                save_fc_kind=save_fc_kind,
+            )
+        out_shape = (*orig_shape[:-1], self.out_features)
+        return q_g.view(out_shape), s_g, (fc_saved.view(out_shape) if fc_saved is not None else None)
+
+    def forward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        """Group-128 INT8 GEMM consuming ``(q_in, s_in_g128)`` with optional fused res+gate."""
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        M = x_2d.shape[0]
+        if x_2d.is_cuda and _get_cc(x_2d.device) >= (8, 0) and 16 <= M <= 256 and self.in_features >= 128:
+            out_2d = fused_int8_splitk_v5(
+                x_2d,
+                self.weight_int8,
+                s_in_g128,
+                self.weight_scale,
+                g128_in=True,
+                bias=self.bias,
+                out_dtype=out_dtype,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+            )
+        else:
+            out_2d = fused_g128_int8_matmul(
+                x_2d,
+                self.weight_int8,
+                s_in_g128,
+                self.weight_scale,
+                bias=self.bias,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+                out_dtype=out_dtype,
+                adjoint=False,
+            )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_cproj_gelu_bwd_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        fc_out_saved: torch.Tensor,
+        *,
+        fc_out_kind: str = "fp8",
+        w_scale_next: Optional[torch.Tensor] = None,
+        adjoint: bool = False,
+        g128_in: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused ``mlp.c_proj`` INT8 backward + ``GELU'(fc_out)`` + group-128 INT8 quant."""
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        if adjoint:
+            b_i8 = self.weight_int8
+            b_scale: Optional[torch.Tensor] = None
+        else:
+            b_i8, b_scale = self._get_transposed_int8()
+        if dy_2d.is_cuda and _get_cc(dy_2d.device) >= (8, 0) and 16 <= M <= 256 and self.out_features >= 64:
+            q_dfc, s_dfc = fused_int8_splitk_v5(
+                dy_2d,
+                b_i8,
+                s_in if g128_in else s_in.reshape(-1),
+                b_scale,
+                adjoint=adjoint,
+                g128_in=g128_in,
+                epilogue="cproj_bwd_gelu_g128",
+                out_quant="int8",
+                fc_saved=fc_out_saved,
+                fc_is_int8_fixed=(fc_out_kind == "int8_fixed"),
+                w_scale_next=w_scale_next,
+            )
+        else:
+            q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_int8(
+                dy_2d,
+                b_i8,
+                s_in if g128_in else s_in.reshape(-1),
+                b_scale,
+                fc_out_saved,
+                fc_out_kind=fc_out_kind,
+                w_scale_next=w_scale_next,
+                adjoint=adjoint,
+            )
+        return q_dfc.view(*orig_shape[:-1], self.in_features), s_dfc
+
+    def backward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        adjoint: bool = False,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Group-128 INT8 backward GEMM (either cached ``W^T`` NT or zero-``W^T`` NN adjoint)."""
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        if adjoint:
+            b_i8 = self.weight_int8
+            b_scale: Optional[torch.Tensor] = None
+        else:
+            b_i8, b_scale = self._get_transposed_int8()
+        if dy_2d.is_cuda and _get_cc(dy_2d.device) >= (8, 0) and 16 <= M <= 256 and self.out_features >= 128:
+            dx = fused_int8_splitk_v5(
+                dy_2d,
+                b_i8,
+                s_in_g128,
+                b_scale,
+                adjoint=adjoint,
+                g128_in=True,
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+            )
+        else:
+            dx = fused_g128_int8_matmul(
+                dy_2d,
+                b_i8,
+                s_in_g128,
+                b_scale,
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+                adjoint=adjoint,
+            )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
+
     def backward_prequant_adjoint(
         self,
         dy_tilde_int8: torch.Tensor,
@@ -537,6 +750,16 @@ class FastInt8W8A8Linear(nn.Module):
         if not dy_2d.is_contiguous():
             dy_2d = dy_2d.contiguous()
         M = dy_2d.shape[0]
+        if dy_2d.is_cuda and _get_cc(dy_2d.device) < (8, 0):
+            # SM 7.5 Turing guard: Triton 3.x does not lower tl.dot(i8, i8); use cuBLASLt _int_mm
+            w_col = self.weight_int8.t().contiguous().t()
+            acc = _safe_int_mm(dy_2d, w_col)
+            ones_n = torch.ones((self.in_features,), device=dy_2d.device, dtype=torch.float32)
+            dx = fused_int32_dequant_epilogue(acc, dy_tilde_scale.reshape(-1), ones_n, bias=None, out_dtype=out_dtype)
+            if out_bhtd is not None:
+                B, H, T, D = out_bhtd
+                return dx.view(B, T, H, D).transpose(1, 2).contiguous()
+            return dx.view(*orig_shape[:-1], self.in_features)
         if (
             dy_2d.is_cuda
             and _get_cc(dy_2d.device) >= (8, 0)
@@ -544,10 +767,11 @@ class FastInt8W8A8Linear(nn.Module):
             and self.out_features >= 64
             and self.in_features >= 64
         ):
-            dx = fused_adjoint_int8_splitk_l2_matmul(
+            dx = fused_int8_splitk_v5(
                 dy_2d,
                 self.weight_int8,
                 dy_tilde_scale.reshape(-1),
+                adjoint=True,
                 out_dtype=out_dtype,
                 out_bhtd=out_bhtd,
             )
@@ -853,7 +1077,7 @@ class FastFp8W8A8Linear(nn.Module):
         use_f16 = self._use_f16_acc(x_fp8.device)
         if x_fp8.is_cuda and M >= 16 and K >= 64 and N >= 64:
             if M <= 256:
-                return fused_fp8_splitk_l2_matmul(
+                return fused_fp8_splitk_v5(
                     x_fp8,
                     w_fp8,
                     x_scale.reshape(-1),
@@ -866,34 +1090,20 @@ class FastFp8W8A8Linear(nn.Module):
                     out_bhtd=out_bhtd,
                     use_f16_accum=False,
                 )
-            if use_f16:
-                if out_bhtd is not None and bias is None and res is None and gate is None:
-                    return fused_matmul_bhtd(
-                        x_fp8,
-                        w_fp8,
-                        x_scale.reshape(-1),
-                        w_scale,
-                        out_bhtd,
-                        is_fp8=True,
-                        use_f16_accum=True,
-                        out_dtype=out_dtype,
-                    )
-                out = fused_fp8_matmul(
+            if use_f16 or self.use_fast_accum:
+                return fused_fp8_cublaslt_matmul(
                     x_fp8,
                     w_fp8,
                     x_scale.reshape(-1),
                     w_scale,
                     bias=bias,
-                    out_dtype=out_dtype,
                     res=res,
                     gate=gate,
-                    seq_len=seq_len,
-                    use_f16_accum=True,
+                    seq_len=seq_len if seq_len > 0 else None,
+                    out_dtype=out_dtype,
+                    out_bhtd=out_bhtd,
+                    use_fast_accum=self.use_fast_accum,
                 )
-                if out_bhtd is not None:
-                    B, H, T, D = out_bhtd
-                    return out.view(B, T, H, D).transpose(1, 2).contiguous()
-                return out
         out = _scaled_mm_rowwise(
             x_fp8,
             w_fp8.t(),
@@ -914,12 +1124,18 @@ class FastFp8W8A8Linear(nn.Module):
 
     def can_fuse_c_attn(self, M: int, H: int) -> bool:
         """Return True when fused FP8 ``c_attn`` + QK-RMSNorm / Sage prep is beneficial and supported."""
-        if self.block_size is not None or self.bias is not None or M <= 256 or self.in_features < 64:
+        if self.block_size is not None or self.bias is not None or M < 16 or self.in_features < 64:
             return False
         if self.out_features % (3 * H) != 0:
             return False
         D = self.out_features // (3 * H)
-        return D in (64, 128)
+        if D not in (64, 128):
+            return False
+        # At M > 256 on SM 8.9+, cuBLASLt _scaled_mm (475-532 TOPS) + fused_qkv_qk_rmsnorm beats
+        # Triton BK=64 FP8 c_attn by ~25%; keep fused Split-K c_attn for 16 <= M <= 256!
+        if M > 256 and self.weight_fp8.is_cuda and _is_sm89_plus(self.weight_fp8.device) and self.use_fast_accum:
+            return False
+        return True
 
     def forward_c_attn_qk_rmsnorm(
         self,
@@ -938,23 +1154,43 @@ class FastFp8W8A8Linear(nn.Module):
         """Fused ``c_attn`` FP8 GEMM + exact FP32 QK-RMSNorm writing contiguous ``[B, H, T, D]`` Q, K, V."""
         assert self.block_size is None, "forward_c_attn_qk_rmsnorm requires per-channel FP8 weights"
         M = B * T
-        if self.bias is None and q_in.is_cuda and M > 256 and self.in_features >= 64:
-            return fused_c_attn_qk_rmsnorm(
-                q_in,
-                self.weight_fp8,
-                s_in,
-                self.weight_scale,
-                q_norm_w,
-                k_norm_w,
-                B,
-                T,
-                H,
-                eps=eps,
-                quant="fp8",
-                out_dtype=out_dtype,
-                save_rstd=save_rstd,
-                use_f16_accum=self._use_f16_acc(q_in.device),
-            )
+        if self.bias is None and q_in.is_cuda and self.in_features >= 64:
+            if 16 <= M <= 256:
+                x_2d = q_in.reshape(M, self.in_features)
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+                return fused_fp8_splitk_v5(
+                    x_2d,
+                    self.weight_fp8,
+                    s_in.reshape(-1),
+                    self.weight_scale,
+                    use_f16_accum=False,
+                    epilogue="c_attn_qk",
+                    out_dtype=out_dtype,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    B=B,
+                    H=H,
+                    eps=eps,
+                    save_rstd=save_rstd,
+                )
+            if M > 256:
+                return fused_c_attn_qk_rmsnorm(
+                    q_in,
+                    self.weight_fp8,
+                    s_in,
+                    self.weight_scale,
+                    q_norm_w,
+                    k_norm_w,
+                    B,
+                    T,
+                    H,
+                    eps=eps,
+                    quant="fp8",
+                    out_dtype=out_dtype,
+                    save_rstd=save_rstd,
+                    use_f16_accum=self._use_f16_acc(q_in.device),
+                )
         from .fast_ops import fused_qkv_qk_rmsnorm
 
         qkv = self.forward_prequant(q_in, s_in, out_dtype=out_dtype)
@@ -1003,6 +1239,7 @@ class FastFp8W8A8Linear(nn.Module):
         s_in: torch.Tensor,
         *,
         save_fp8: bool = False,
+        save_fc_kind: Optional[str] = None,
     ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
         """Fused FP8 ``c_fc`` GEMM + exact FP32 GELU + group-128 FP8 quant (+ optional 1-byte FP8 ``fc_out``)."""
         assert self.block_size is None and self.bias is None, (
@@ -1012,14 +1249,28 @@ class FastFp8W8A8Linear(nn.Module):
         x_2d = q_in.reshape(-1, self.in_features)
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
-        q_g, s_g, fc_fp8 = fused_cfc_gelu_g128_fp8(
-            x_2d,
-            self.weight_fp8,
-            s_in.reshape(-1),
-            self.weight_scale,
-            save_fp8=save_fp8,
-            use_f16_accum=self._use_f16_acc(x_2d.device),
-        )
+        M = x_2d.shape[0]
+        do_save_fp8 = save_fp8 or (save_fc_kind == "fp8")
+        if x_2d.is_cuda and 16 <= M <= 256 and self.in_features >= 64:
+            q_g, s_g, fc_fp8 = fused_fp8_splitk_v5(
+                x_2d,
+                self.weight_fp8,
+                s_in.reshape(-1),
+                self.weight_scale,
+                use_f16_accum=False,
+                epilogue="cfc_gelu_g128",
+                save_fc="fp8" if do_save_fp8 else None,
+                out_quant="fp8",
+            )
+        else:
+            q_g, s_g, fc_fp8 = fused_cfc_gelu_g128_fp8_v5(
+                x_2d,
+                self.weight_fp8,
+                s_in.reshape(-1),
+                self.weight_scale,
+                save_fp8=do_save_fp8,
+                use_f16_accum=self._use_f16_acc(x_2d.device),
+            )
         out_shape = (*orig_shape[:-1], self.out_features)
         return q_g.view(out_shape), s_g, (fc_fp8.view(out_shape) if fc_fp8 is not None else None)
 
@@ -1033,24 +1284,41 @@ class FastFp8W8A8Linear(nn.Module):
         gate: Optional[torch.Tensor] = None,
         seq_len: int = 0,
     ) -> torch.Tensor:
-        """Group-128 FP8 GEMM consuming ``s_in_g128 [K//128, M]`` with optional fused res+gate."""
+        """Group-128 FP8 GEMM consuming ``s_in_g128`` with optional fused res+gate."""
         assert self.block_size is None, "forward_g128 requires per-channel FP8 weights"
         orig_shape = q_in.shape
         x_2d = q_in.reshape(-1, self.in_features)
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
-        out_2d = fused_g128_fp8_matmul(
-            x_2d,
-            self.weight_fp8,
-            s_in_g128,
-            self.weight_scale,
-            out_dtype=out_dtype,
-            bias=self.bias,
-            res=res,
-            gate=gate,
-            seq_len=seq_len if seq_len > 0 else None,
-            use_f16_accum=self._use_f16_acc(x_2d.device),
-        )
+        M = x_2d.shape[0]
+        if x_2d.is_cuda and 16 <= M <= 256 and self.in_features >= 128:
+            out_2d = fused_fp8_splitk_v5(
+                x_2d,
+                self.weight_fp8,
+                s_in_g128,
+                self.weight_scale,
+                g128_in=True,
+                use_f16_accum=False,
+                bias=self.bias,
+                out_dtype=out_dtype,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+            )
+        else:
+            out_2d = fused_g128_fp8_matmul_v5(
+                x_2d,
+                self.weight_fp8,
+                s_in_g128,
+                self.weight_scale,
+                out_dtype=out_dtype,
+                bias=self.bias,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+                adjoint=False,
+                use_f16_accum=self._use_f16_acc(x_2d.device),
+            )
         return out_2d.view(*orig_shape[:-1], self.out_features)
 
     def backward_cproj_gelu_bwd_g128(
@@ -1068,21 +1336,47 @@ class FastFp8W8A8Linear(nn.Module):
         dy_2d = q_in.reshape(-1, self.out_features)
         if not dy_2d.is_contiguous():
             dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
         if adjoint:
             b_fp8 = self.weight_fp8
             b_scale: Optional[torch.Tensor] = None
         else:
             b_fp8, b_scale = self._get_transposed_fp8()
-        q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_fp8(
-            dy_2d,
-            b_fp8,
-            s_in.reshape(-1),
-            b_scale,
-            fc_out_fp8,
-            w_scale_next=w_scale_next,
-            adjoint=adjoint,
-            use_f16_accum=self._use_f16_acc(dy_2d.device),
-        )
+        if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64:
+            q_dfc, s_dfc = fused_fp8_splitk_v5(
+                dy_2d,
+                b_fp8,
+                s_in.reshape(-1),
+                b_scale,
+                adjoint=adjoint,
+                use_f16_accum=False,
+                epilogue="cproj_bwd_gelu_g128",
+                out_quant="fp8",
+                fc_saved=fc_out_fp8,
+                w_scale_next=w_scale_next,
+            )
+        elif not adjoint:
+            q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_fp8_v5(
+                dy_2d,
+                b_fp8,
+                s_in.reshape(-1),
+                b_scale,
+                fc_out_fp8,
+                w_scale_next=w_scale_next,
+                adjoint=False,
+                use_f16_accum=self._use_f16_acc(dy_2d.device),
+            )
+        else:
+            q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_fp8(
+                dy_2d,
+                b_fp8,
+                s_in.reshape(-1),
+                b_scale,
+                fc_out_fp8,
+                w_scale_next=w_scale_next,
+                adjoint=True,
+                use_f16_accum=self._use_f16_acc(dy_2d.device),
+            )
         return q_dfc.view(*orig_shape[:-1], self.in_features), s_dfc
 
     def backward_g128(
@@ -1092,6 +1386,7 @@ class FastFp8W8A8Linear(nn.Module):
         *,
         out_dtype: torch.dtype = torch.bfloat16,
         adjoint: bool = False,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
     ) -> torch.Tensor:
         """Group-128 FP8 backward GEMM (either standard cached ``W^T`` or zero-``W^T`` adjoint)."""
         assert self.block_size is None, "backward_g128 requires per-channel FP8 weights"
@@ -1099,25 +1394,38 @@ class FastFp8W8A8Linear(nn.Module):
         dy_2d = q_in.reshape(-1, self.out_features)
         if not dy_2d.is_contiguous():
             dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
         use_f16 = self._use_f16_acc(dy_2d.device)
         if adjoint:
-            dx_2d = fused_g128_fp8_adjoint_matmul(
+            b_fp8 = self.weight_fp8
+            b_scale: Optional[torch.Tensor] = None
+        else:
+            b_fp8, b_scale = self._get_transposed_fp8()
+        if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 128:
+            dx_2d = fused_fp8_splitk_v5(
                 dy_2d,
-                self.weight_fp8,
+                b_fp8,
                 s_in_g128,
+                b_scale,
+                adjoint=adjoint,
+                g128_in=True,
+                use_f16_accum=False,
                 out_dtype=out_dtype,
-                use_f16_accum=use_f16,
+                out_bhtd=out_bhtd,
             )
         else:
-            w_fp8_t, w_scale_t = self._get_transposed_fp8()
-            dx_2d = fused_g128_fp8_matmul(
+            dx_2d = fused_g128_fp8_matmul_v5(
                 dy_2d,
-                w_fp8_t,
+                b_fp8,
                 s_in_g128,
-                w_scale_t,
+                b_scale,
                 out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+                adjoint=adjoint,
                 use_f16_accum=use_f16,
             )
+        if out_bhtd is not None:
+            return dx_2d
         return dx_2d.view(*orig_shape[:-1], self.in_features)
 
     def forward_prequant(
@@ -1193,12 +1501,23 @@ class FastFp8W8A8Linear(nn.Module):
         M = dy_2d.shape[0]
         use_f16 = self._use_f16_acc(dy_2d.device)
         if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
-            dx = fused_adjoint_fp8_splitk_l2_matmul(
+            dx = fused_fp8_splitk_v5(
                 dy_2d,
                 self.weight_fp8,
                 dy_tilde_scale.reshape(-1),
-                out_dtype=out_dtype,
+                adjoint=True,
                 use_f16_accum=False,
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+            )
+        elif dy_2d.is_cuda and use_f16 and self.out_features >= 128 and self.in_features >= 64:
+            dx = fused_fp8_kpromote128_matmul(
+                dy_2d,
+                self.weight_fp8,
+                dy_tilde_scale.reshape(-1),
+                adjoint=True,
+                use_f16_accum=True,
+                out_dtype=out_dtype,
                 out_bhtd=out_bhtd,
             )
         else:
@@ -1273,10 +1592,27 @@ class FastFp8W8A8Linear(nn.Module):
     ) -> "FastFp8W8A8Linear":
         """Convert ``FP8Linear`` (FineGrainedFP8), TorchAO ``Float8Tensor``, CompressedTensors FP8, or ``nn.Linear``."""
         if isinstance(module, cls):
-            module.backward_mode = backward_mode
-            module.use_fast_accum = use_fast_accum
-            module.zero_weight_transpose = zero_weight_transpose
-            if zero_weight_transpose:
+            needs_repack = (repack_per_channel and module.block_size is not None) or (
+                bool(use_sm89_f16_accum) != bool(module.use_sm89_f16_accum)
+            )
+            if not needs_repack:
+                module.backward_mode = backward_mode
+                module.use_fast_accum = use_fast_accum
+                module.zero_weight_transpose = zero_weight_transpose
+                if zero_weight_transpose:
+                    module.invalidate_transpose_cache()
+                return module
+            with torch.no_grad():
+                w_fp32 = module.dequantize_weight(dtype=torch.float32)
+                qmax = SM89_F16ACC_WEIGHT_MAX if use_sm89_f16_accum else FP8_E4M3_MAX
+                q_w, s_w = _quantize_weight_per_channel_fp8(w_fp32, qmax=qmax)
+                module.weight_fp8 = q_w
+                module.weight_scale = s_w
+                module.block_size = None
+                module.use_sm89_f16_accum = use_sm89_f16_accum
+                module.backward_mode = backward_mode
+                module.use_fast_accum = use_fast_accum
+                module.zero_weight_transpose = zero_weight_transpose
                 module.invalidate_transpose_cache()
             return module
         in_features = int(module.in_features)
@@ -1475,6 +1811,10 @@ class FastW4A8Linear(nn.Module):
         self._cached_w_t_scale_gn: Optional[torch.Tensor] = None
         self._cached_w_t_i8: Optional[torch.Tensor] = None
         self._cached_w_t_i8_scale: Optional[torch.Tensor] = None
+        self._cached_fp8_row_scale_448: Optional[torch.Tensor] = None
+        self._cached_fp8_row_scale_175: Optional[torch.Tensor] = None
+        self._cached_fp8_col_scale_448: Optional[torch.Tensor] = None
+        self._cached_fp8_col_scale_175: Optional[torch.Tensor] = None
 
     def _get_weight_scale_gn(self) -> torch.Tensor:
         """Lazily cache coalesced ``[num_g, N]`` weight scales (~1.5 MB total across 3B)."""
@@ -1484,19 +1824,62 @@ class FastW4A8Linear(nn.Module):
         return self._weight_scale_gn
 
     def _get_cached_row_scale(self) -> torch.Tensor:
-        """Lazily cache frozen per-row INT8 unpack scale ``[N]`` FP32 once on device."""
+        """Lazily cache exact frozen per-row INT8 unpack scale ``[N]`` FP32 once on device."""
         if self._cached_row_scale is not None and self._cached_row_scale.device == self.weight_packed.device:
             return self._cached_row_scale
         with torch.inference_mode(False), torch.no_grad():
-            ws_max = self.weight_scale.float().abs().amax(dim=1)
             if self._is_nvfp4:
-                if self.weight_global_scale is not None:
-                    ws_max = ws_max / self.weight_global_scale.float().reshape(1)
-                sc = (ws_max * (6.0 / INT8_QMAX)).clamp(min=INT8_MIN_SCALE).contiguous()
+                sc = compute_nvfp4_row_scale(self.weight_packed, self.weight_scale, self.weight_global_scale)
+            elif self.signed_packing:
+                sc = compute_w4_signed_row_scale(self.weight_packed, self.weight_scale, group_size=self.group_size)
             else:
+                ws_max = self.weight_scale.float().abs().amax(dim=1)
                 sc = (ws_max * (8.0 / INT8_QMAX)).clamp(min=INT8_MIN_SCALE).contiguous()
             self._cached_row_scale = sc
         return self._cached_row_scale
+
+    def _get_cached_fp8_row_scale(self, qmax: float = FP8_E4M3_MAX) -> torch.Tensor:
+        """Lazily cache exact frozen per-row FP8 unpack scale ``[N]`` FP32 for NVFP4 on SM 8.9+."""
+        use_175 = qmax < 10.0
+        cached = self._cached_fp8_row_scale_175 if use_175 else self._cached_fp8_row_scale_448
+        if cached is not None and cached.device == self.weight_packed.device:
+            return cached
+        with torch.inference_mode(False), torch.no_grad():
+            # Reuse exact row amax from INT8 row scale: amax = sc_i8 * INT8_QMAX
+            sc_i8 = self._get_cached_row_scale()
+            sc = (sc_i8 * (INT8_QMAX / float(qmax))).clamp(min=FP8_MIN_SCALE).contiguous()
+            if use_175:
+                self._cached_fp8_row_scale_175 = sc
+            else:
+                self._cached_fp8_row_scale_448 = sc
+        return sc
+
+    def _get_cached_fp8_col_scale(self, qmax: float = FP8_E4M3_MAX) -> torch.Tensor:
+        """Lazily cache exact frozen per-column FP8 unpack scale ``[K]`` FP32 for NVFP4 on SM 8.9+."""
+        use_175 = qmax < 10.0
+        cached = self._cached_fp8_col_scale_175 if use_175 else self._cached_fp8_col_scale_448
+        if cached is not None and cached.device == self.weight_packed.device:
+            return cached
+        with torch.inference_mode(False), torch.no_grad():
+            sc_i8 = self._get_cached_col_scale()
+            sc = (sc_i8 * (INT8_QMAX / float(qmax))).clamp(min=FP8_MIN_SCALE).contiguous()
+            if use_175:
+                self._cached_fp8_col_scale_175 = sc
+            else:
+                self._cached_fp8_col_scale_448 = sc
+        return sc
+
+    def _unpack_to_fp8_scratch(self, qmax: float = FP8_E4M3_MAX) -> tuple[torch.Tensor, torch.Tensor]:
+        row_scale = self._get_cached_fp8_row_scale(qmax=qmax)
+        return unpack_nvfp4_to_fp8(
+            self.weight_packed, self.weight_scale, self.weight_global_scale, row_scale=row_scale, qmax=qmax
+        )
+
+    def _unpack_to_fp8_transposed_scratch(self, qmax: float = FP8_E4M3_MAX) -> tuple[torch.Tensor, torch.Tensor]:
+        col_scale = self._get_cached_fp8_col_scale(qmax=qmax)
+        return unpack_nvfp4_to_fp8_transposed(
+            self.weight_packed, self.weight_scale, self.weight_global_scale, col_scale=col_scale, qmax=qmax
+        )
 
     def _get_cached_col_scale(self) -> torch.Tensor:
         """Lazily cache exact frozen per-column INT8 unpack scale ``[K]`` FP32 once on device."""
@@ -1539,8 +1922,8 @@ class FastW4A8Linear(nn.Module):
         )
 
     def can_fuse_c_attn(self, M: int, H: int) -> bool:
-        """Return True when on-the-fly W4->INT8 unpack + fused ``c_attn`` kernel is supported."""
-        if self.bias is not None or M <= 256 or self.in_features < 64:
+        """Return True when on-the-fly W4->INT8/FP8 unpack or Split-K fused ``c_attn`` is supported."""
+        if self.bias is not None or M < 16 or self.in_features < 64:
             return False
         if not (self._is_nvfp4 or self.signed_packing):
             return False
@@ -1549,7 +1932,12 @@ class FastW4A8Linear(nn.Module):
         if self.out_features % (3 * H) != 0:
             return False
         D = self.out_features // (3 * H)
-        return D in (64, 128)
+        if D not in (64, 128):
+            return False
+        # At M > 256 on SM 8.9+, NVFP4->FP8 unpack + cuBLASLt _scaled_mm beats Triton FP8 c_attn!
+        if self._is_nvfp4 and M > 256 and self.weight_packed.is_cuda and _get_cc(self.weight_packed.device) >= (8, 9):
+            return False
+        return True
 
     def forward_c_attn_qk_rmsnorm(
         self,
@@ -1565,9 +1953,65 @@ class FastW4A8Linear(nn.Module):
         out_dtype: torch.dtype = torch.bfloat16,
         save_rstd: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor], Optional[torch.Tensor]]:
-        """On-the-fly W4->INT8 scratch unpack + fused ``c_attn`` QK-RMSNorm (zero ``qkv`` HBM)."""
+        """On-the-fly W4/NVFP4 fused ``c_attn`` QK-RMSNorm (zero ``qkv`` HBM across all M >= 16)."""
         M = B * T
         if self.can_fuse_c_attn(M, H) and q_in.is_cuda:
+            if 16 <= M <= 256:
+                x_2d = q_in.reshape(M, self.in_features)
+                if not x_2d.is_contiguous():
+                    x_2d = x_2d.contiguous()
+                if self._is_nvfp4:
+                    return fused_nvfp4_f16_splitk_v5(
+                        x_2d,
+                        self.weight_packed,
+                        self._get_weight_scale_gn(),
+                        self.weight_global_scale,
+                        a_scale=s_in.reshape(-1),
+                        adjoint=False,
+                        epilogue="c_attn_qk",
+                        out_dtype=out_dtype,
+                        q_norm_w=q_norm_w,
+                        k_norm_w=k_norm_w,
+                        B=B,
+                        H=H,
+                        eps=eps,
+                        save_rstd=save_rstd,
+                    )
+                return fused_w4a8_splitk_v5(
+                    x_2d,
+                    self.weight_packed,
+                    s_in.reshape(-1),
+                    self._get_weight_scale_gn(),
+                    group_size=self.group_size,
+                    epilogue="c_attn_qk",
+                    out_dtype=out_dtype,
+                    q_norm_w=q_norm_w,
+                    k_norm_w=k_norm_w,
+                    B=B,
+                    H=H,
+                    eps=eps,
+                    save_rstd=save_rstd,
+                )
+            if self._is_nvfp4 and q_in.dtype == torch.float8_e4m3fn:
+                use_f16 = _is_sm89(q_in.device)
+                qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+                w_fp8, w_sc = self._unpack_to_fp8_scratch(qmax=qmax)
+                return fused_c_attn_qk_rmsnorm(
+                    q_in,
+                    w_fp8,
+                    s_in,
+                    w_sc,
+                    q_norm_w,
+                    k_norm_w,
+                    B,
+                    T,
+                    H,
+                    eps=eps,
+                    quant="fp8",
+                    out_dtype=out_dtype,
+                    save_rstd=save_rstd,
+                    use_f16_accum=use_f16,
+                )
             w_i8, w_sc = self._unpack_to_int8_scratch()
             return fused_c_attn_qk_rmsnorm(
                 q_in,
@@ -1606,8 +2050,27 @@ class FastW4A8Linear(nn.Module):
         *,
         v_fp8: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
-        """On-the-fly W4->INT8 scratch unpack + fused ``c_attn`` SageAttention prep."""
+        """On-the-fly W4/NVFP4 scratch unpack + fused ``c_attn`` SageAttention prep."""
         assert self.bias is None and (self._is_nvfp4 or self.signed_packing)
+        if self._is_nvfp4 and q_in.dtype == torch.float8_e4m3fn:
+            use_f16 = _is_sm89(q_in.device)
+            qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+            w_fp8, w_sc = self._unpack_to_fp8_scratch(qmax=qmax)
+            return fused_c_attn_sage_prep(
+                q_in,
+                w_fp8,
+                s_in,
+                w_sc,
+                q_norm_w,
+                k_norm_w,
+                B,
+                T,
+                H,
+                eps=eps,
+                quant="fp8",
+                v_fp8=v_fp8,
+                use_f16_accum=use_f16,
+            )
         w_i8, w_sc = self._unpack_to_int8_scratch()
         return fused_c_attn_sage_prep(
             q_in,
@@ -1623,6 +2086,325 @@ class FastW4A8Linear(nn.Module):
             quant="int8",
             v_fp8=v_fp8,
         )
+
+    def forward_cfc_gelu_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        *,
+        save_fp8: bool = False,
+        save_fc_kind: Optional[str] = None,
+    ) -> tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]:
+        """Fused W4/NVFP4 ``c_fc`` + exact GELU + group-128 quant (+ optional 1-byte ``fc_out``)."""
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        M = x_2d.shape[0]
+        is_fp8_act = x_2d.dtype == torch.float8_e4m3fn
+        fc_kind = "fp8" if save_fp8 else save_fc_kind
+        if x_2d.is_cuda and _get_cc(x_2d.device) >= (8, 0) and 16 <= M <= 256 and self.in_features >= 64:
+            if self._is_nvfp4:
+                q_g, s_g, fc_saved = fused_nvfp4_f16_splitk_v5(
+                    x_2d,
+                    self.weight_packed,
+                    self._get_weight_scale_gn(),
+                    self.weight_global_scale,
+                    a_scale=s_in.reshape(-1),
+                    adjoint=False,
+                    epilogue="cfc_gelu_g128",
+                    save_fc=fc_kind,
+                    out_quant="fp8" if is_fp8_act else "int8",
+                )
+            else:
+                q_g, s_g, fc_saved = fused_w4a8_splitk_v5(
+                    x_2d,
+                    self.weight_packed,
+                    s_in.reshape(-1),
+                    self._get_weight_scale_gn(),
+                    group_size=self.group_size,
+                    epilogue="cfc_gelu_g128",
+                    save_fc=fc_kind,
+                    out_quant="int8",
+                )
+        elif self._is_nvfp4 and is_fp8_act:
+            use_f16 = _is_sm89(x_2d.device)
+            qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+            w_fp8, w_sc = self._unpack_to_fp8_scratch(qmax=qmax)
+            q_g, s_g, fc_saved = fused_cfc_gelu_g128_fp8_v5(
+                x_2d,
+                w_fp8,
+                s_in.reshape(-1),
+                w_sc,
+                bias=self.bias,
+                save_fp8=(fc_kind == "fp8"),
+                use_f16_accum=use_f16,
+            )
+        else:
+            w_i8, w_sc = self._unpack_to_int8_scratch()
+            q_g, s_g, fc_saved = fused_cfc_gelu_g128_int8(
+                x_2d,
+                w_i8,
+                s_in.reshape(-1),
+                w_sc,
+                bias=self.bias,
+                save_fc_kind=fc_kind,
+            )
+        out_shape = (*orig_shape[:-1], self.out_features)
+        return q_g.view(out_shape), s_g, (fc_saved.view(out_shape) if fc_saved is not None else None)
+
+    def forward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        res: Optional[torch.Tensor] = None,
+        gate: Optional[torch.Tensor] = None,
+        seq_len: int = 0,
+    ) -> torch.Tensor:
+        """Group-128 W4/NVFP4 forward GEMM with optional fused res+gate."""
+        orig_shape = q_in.shape
+        x_2d = q_in.reshape(-1, self.in_features)
+        if not x_2d.is_contiguous():
+            x_2d = x_2d.contiguous()
+        M = x_2d.shape[0]
+        is_fp8_act = x_2d.dtype == torch.float8_e4m3fn
+        if x_2d.is_cuda and _get_cc(x_2d.device) >= (8, 0) and 16 <= M <= 256 and self.in_features >= 128:
+            if self._is_nvfp4:
+                # Dequantize g128 activation to BF16 once (tiny M<=256 -> ~3 us) for direct-FP16 NVFP4 Split-K
+                num_g = self.in_features // 128
+                s_mg = s_in_g128.t().contiguous() if s_in_g128.shape == (num_g, M) else s_in_g128.reshape(M, num_g)
+                x_bf16 = (x_2d.float().view(M, num_g, 128) * s_mg.float().unsqueeze(-1)).view(M, self.in_features).to(out_dtype)
+                out_2d = fused_nvfp4_f16_splitk_v5(
+                    x_bf16,
+                    self.weight_packed,
+                    self._get_weight_scale_gn(),
+                    self.weight_global_scale,
+                    a_scale=None,
+                    adjoint=False,
+                    bias=self.bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                )
+            else:
+                out_2d = fused_w4a8_splitk_v5(
+                    x_2d,
+                    self.weight_packed,
+                    s_in_g128,
+                    self._get_weight_scale_gn(),
+                    group_size=self.group_size,
+                    g128_in=True,
+                    bias=self.bias,
+                    out_dtype=out_dtype,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                )
+        elif self._is_nvfp4 and is_fp8_act:
+            use_f16 = _is_sm89(x_2d.device)
+            qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+            w_fp8, w_sc = self._unpack_to_fp8_scratch(qmax=qmax)
+            out_2d = fused_g128_fp8_matmul_v5(
+                x_2d,
+                w_fp8,
+                s_in_g128,
+                w_sc,
+                bias=self.bias,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+                out_dtype=out_dtype,
+                adjoint=False,
+                use_f16_accum=use_f16,
+            )
+        else:
+            w_i8, w_sc = self._unpack_to_int8_scratch()
+            out_2d = fused_g128_int8_matmul(
+                x_2d,
+                w_i8,
+                s_in_g128,
+                w_sc,
+                bias=self.bias,
+                res=res,
+                gate=gate,
+                seq_len=seq_len if seq_len > 0 else None,
+                out_dtype=out_dtype,
+                adjoint=False,
+            )
+        return out_2d.view(*orig_shape[:-1], self.out_features)
+
+    def backward_cproj_gelu_bwd_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in: torch.Tensor,
+        fc_out_saved: torch.Tensor,
+        *,
+        fc_out_kind: str = "fp8",
+        w_scale_next: Optional[torch.Tensor] = None,
+        adjoint: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Fused W4/NVFP4 ``mlp.c_proj`` backward + ``GELU'(fc_out)`` + group-128 quant."""
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        is_fp8_act = dy_2d.dtype == torch.float8_e4m3fn
+        if dy_2d.is_cuda and _get_cc(dy_2d.device) >= (8, 0) and 16 <= M <= 256 and self.out_features >= 64:
+            if self._is_nvfp4:
+                if (not self.low_memory) and (not is_fp8_act) and (self.out_features % 128 == 0):
+                    p_t, _ = self._get_transposed_w4()
+                    s_t_gn = self._get_transposed_w4_scale_gn()
+                    q_dfc, s_dfc = fused_w4a8_splitk_v5(
+                        dy_2d,
+                        p_t,
+                        s_in.reshape(-1),
+                        s_t_gn,
+                        group_size=128,
+                        epilogue="cproj_bwd_gelu_g128",
+                        out_quant="int8",
+                        fc_saved=fc_out_saved,
+                        fc_is_int8_fixed=(fc_out_kind == "int8_fixed"),
+                        w_scale_next=w_scale_next,
+                    )
+                else:
+                    q_dfc, s_dfc = fused_nvfp4_f16_splitk_v5(
+                        dy_2d,
+                        self.weight_packed,
+                        self.weight_scale,
+                        self.weight_global_scale,
+                        a_scale=s_in.reshape(-1),
+                        adjoint=True,
+                        epilogue="cproj_bwd_gelu_g128",
+                        out_quant="fp8" if is_fp8_act else "int8",
+                        fc_saved=fc_out_saved,
+                        fc_is_int8_fixed=(fc_out_kind == "int8_fixed"),
+                        w_scale_next=w_scale_next,
+                    )
+            else:
+                if not self.low_memory:
+                    p_t, _ = self._get_transposed_w4()
+                    s_t_gn = self._get_transposed_w4_scale_gn()
+                    q_dfc, s_dfc = fused_w4a8_splitk_v5(
+                        dy_2d,
+                        p_t,
+                        s_in.reshape(-1),
+                        s_t_gn,
+                        group_size=self.group_size,
+                        epilogue="cproj_bwd_gelu_g128",
+                        out_quant="int8",
+                        fc_saved=fc_out_saved,
+                        fc_is_int8_fixed=(fc_out_kind == "int8_fixed"),
+                        w_scale_next=w_scale_next,
+                    )
+                else:
+                    w_t_i8, w_t_sc = self._unpack_to_int8_transposed_scratch()
+                    q_dfc, s_dfc = fused_int8_splitk_v5(
+                        dy_2d,
+                        w_t_i8,
+                        s_in.reshape(-1),
+                        w_t_sc,
+                        epilogue="cproj_bwd_gelu_g128",
+                        out_quant="int8",
+                        fc_saved=fc_out_saved,
+                        fc_is_int8_fixed=(fc_out_kind == "int8_fixed"),
+                        w_scale_next=w_scale_next,
+                    )
+        elif self._is_nvfp4 and is_fp8_act:
+            use_f16 = _is_sm89(dy_2d.device)
+            qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+            w_t_fp8, w_t_sc = self._unpack_to_fp8_transposed_scratch(qmax=qmax)
+            q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_fp8_v5(
+                dy_2d,
+                w_t_fp8,
+                s_in.reshape(-1),
+                w_t_sc,
+                fc_out_saved,
+                w_scale_next=w_scale_next,
+                adjoint=False,
+                use_f16_accum=use_f16,
+            )
+        else:
+            w_t_i8, w_t_sc = self._unpack_to_int8_transposed_scratch()
+            q_dfc, s_dfc = fused_cproj_bwd_gelu_bwd_g128_int8(
+                dy_2d,
+                w_t_i8,
+                s_in.reshape(-1),
+                w_t_sc,
+                fc_out_saved,
+                fc_out_kind=fc_out_kind,
+                w_scale_next=w_scale_next,
+                adjoint=False,
+            )
+        return q_dfc.view(*orig_shape[:-1], self.in_features), s_dfc
+
+    def backward_g128(
+        self,
+        q_in: torch.Tensor,
+        s_in_g128: torch.Tensor,
+        *,
+        out_dtype: torch.dtype = torch.bfloat16,
+        adjoint: bool = False,
+        out_bhtd: Optional[tuple[int, int, int, int]] = None,
+    ) -> torch.Tensor:
+        """Group-128 W4/NVFP4 backward GEMM."""
+        orig_shape = q_in.shape
+        dy_2d = q_in.reshape(-1, self.out_features)
+        if not dy_2d.is_contiguous():
+            dy_2d = dy_2d.contiguous()
+        M = dy_2d.shape[0]
+        is_fp8_act = dy_2d.dtype == torch.float8_e4m3fn
+        if dy_2d.is_cuda and _get_cc(dy_2d.device) >= (8, 0) and 16 <= M <= 256 and self.out_features >= 128:
+            if self._is_nvfp4:
+                if (not self.low_memory) and (not is_fp8_act) and (self.out_features % 128 == 0):
+                    p_t, _ = self._get_transposed_w4()
+                    s_t_gn = self._get_transposed_w4_scale_gn()
+                    dx = fused_w4a8_splitk_v5(
+                        dy_2d, p_t, s_in_g128, s_t_gn, group_size=128, g128_in=True, out_dtype=out_dtype, out_bhtd=out_bhtd
+                    )
+                else:
+                    num_g = self.out_features // 128
+                    s_mg = s_in_g128.t().contiguous() if s_in_g128.shape == (num_g, M) else s_in_g128.reshape(M, num_g)
+                    dy_bf16 = (dy_2d.float().view(M, num_g, 128) * s_mg.float().unsqueeze(-1)).view(M, self.out_features).to(out_dtype)
+                    dx = fused_nvfp4_f16_splitk_v5(
+                        dy_bf16,
+                        self.weight_packed,
+                        self.weight_scale,
+                        self.weight_global_scale,
+                        a_scale=None,
+                        adjoint=True,
+                        out_dtype=out_dtype,
+                        out_bhtd=out_bhtd,
+                    )
+            elif not self.low_memory:
+                p_t, _ = self._get_transposed_w4()
+                s_t_gn = self._get_transposed_w4_scale_gn()
+                dx = fused_w4a8_splitk_v5(
+                    dy_2d, p_t, s_in_g128, s_t_gn, group_size=self.group_size, g128_in=True, out_dtype=out_dtype, out_bhtd=out_bhtd
+                )
+            else:
+                w_t_i8, w_t_sc = self._unpack_to_int8_transposed_scratch()
+                dx = fused_int8_splitk_v5(
+                    dy_2d, w_t_i8, s_in_g128, w_t_sc, g128_in=True, out_dtype=out_dtype, out_bhtd=out_bhtd
+                )
+        elif self._is_nvfp4 and is_fp8_act:
+            use_f16 = _is_sm89(dy_2d.device)
+            qmax = SM89_F16ACC_WEIGHT_MAX if use_f16 else FP8_E4M3_MAX
+            w_t_fp8, w_t_sc = self._unpack_to_fp8_transposed_scratch(qmax=qmax)
+            dx = fused_g128_fp8_matmul_v5(
+                dy_2d, w_t_fp8, s_in_g128, w_t_sc, out_dtype=out_dtype, out_bhtd=out_bhtd, adjoint=False, use_f16_accum=use_f16
+            )
+        else:
+            w_t_i8, w_t_sc = self._unpack_to_int8_transposed_scratch()
+            dx = fused_g128_int8_matmul(
+                dy_2d, w_t_i8, s_in_g128, w_t_sc, out_dtype=out_dtype, out_bhtd=out_bhtd, adjoint=False
+            )
+        if out_bhtd is not None:
+            return dx
+        return dx.view(*orig_shape[:-1], self.in_features)
 
     def forward_fp8_out(
         self,
@@ -1671,18 +2453,32 @@ class FastW4A8Linear(nn.Module):
                 and (K % 64 == 0)
                 and N >= 64
             ):
-                return fused_nvfp4_fp8_splitk_l2_matmul(
+                return fused_nvfp4_f16_splitk_v5(
                     x_i8,
                     self.weight_packed,
-                    x_scale.reshape(-1),
                     self._get_weight_scale_gn(),
                     self.weight_global_scale,
+                    a_scale=x_scale.reshape(-1),
                     adjoint=False,
                     bias=bias,
                     out_dtype=out_dtype,
                     res=res,
                     gate=gate,
                     seq_len=seq_len if seq_len > 0 else None,
+                )
+            if x_i8.dtype == torch.float8_e4m3fn and x_i8.is_cuda and _get_cc(x_i8.device) >= (8, 9):
+                w_fp8, w_sc = self._unpack_to_fp8_scratch(qmax=FP8_E4M3_MAX)
+                return fused_fp8_cublaslt_matmul(
+                    x_i8,
+                    w_fp8,
+                    x_scale.reshape(-1),
+                    w_sc,
+                    bias=bias,
+                    res=res,
+                    gate=gate,
+                    seq_len=seq_len if seq_len > 0 else None,
+                    out_dtype=out_dtype,
+                    use_fast_accum=True,
                 )
             w_i8, w_sc = self._unpack_to_int8_scratch()
             if x_i8.is_cuda and _get_cc(x_i8.device) < (8, 0):
@@ -1692,7 +2488,7 @@ class FastW4A8Linear(nn.Module):
                     res=res, gate=gate, seq_len=seq_len,
                 )
             if x_i8.is_cuda and 16 <= M <= 256 and K >= 64 and N >= 64:
-                return fused_int8_splitk_l2_matmul(
+                return fused_int8_splitk_v5(
                     x_i8,
                     w_i8,
                     x_scale.reshape(-1),
@@ -1737,7 +2533,7 @@ class FastW4A8Linear(nn.Module):
                         seq_len=seq_len,
                     )
                 if 16 <= M <= 256 and K >= 128 and N >= 32:
-                    return fused_w4a8_coalesced_splitk_l2_matmul(
+                    return fused_w4a8_splitk_v5(
                         x_i8,
                         self.weight_packed,
                         x_scale.reshape(-1),
@@ -1802,6 +2598,10 @@ class FastW4A8Linear(nn.Module):
         self._cached_w_t_scale_gn = None
         self._cached_w_t_i8 = None
         self._cached_w_t_i8_scale = None
+        self._cached_fp8_row_scale_448 = None
+        self._cached_fp8_row_scale_175 = None
+        self._cached_fp8_col_scale_448 = None
+        self._cached_fp8_col_scale_175 = None
 
     def dequantize_weight(self, dtype: torch.dtype = torch.bfloat16) -> torch.Tensor:
         if self._is_nvfp4:
@@ -1900,10 +2700,10 @@ class FastW4A8Linear(nn.Module):
             and self.in_features >= 64
             and (self.in_features % 16 == 0)
         ):
-            if (not self.low_memory) and (self.out_features % 128 == 0) and _get_cc(dy_2d.device) >= (8, 0):
+            if (not self.low_memory) and (dy_2d.dtype == torch.int8) and (self.out_features % 128 == 0) and _get_cc(dy_2d.device) >= (8, 0):
                 p_t, _ = self._get_transposed_w4()
                 s_t_gn = self._get_transposed_w4_scale_gn()
-                dx = fused_w4a8_coalesced_splitk_l2_matmul(
+                dx = fused_w4a8_splitk_v5(
                     dy_2d,
                     p_t,
                     dy_scale.reshape(-1),
@@ -1913,15 +2713,28 @@ class FastW4A8Linear(nn.Module):
                     out_bhtd=out_bhtd,
                 )
                 return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
-            dx = fused_nvfp4_fp8_splitk_l2_matmul(
+            dx = fused_nvfp4_f16_splitk_v5(
                 dy_2d,
                 self.weight_packed,
-                dy_scale.reshape(-1),
                 self.weight_scale,
                 self.weight_global_scale,
+                a_scale=dy_scale.reshape(-1),
                 adjoint=True,
                 out_dtype=out_dtype,
                 out_bhtd=out_bhtd,
+            )
+            return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
+
+        if self._is_nvfp4 and dy_2d.dtype == torch.float8_e4m3fn and dy_2d.is_cuda and _get_cc(dy_2d.device) >= (8, 9):
+            w_t_fp8, w_t_sc = self._unpack_to_fp8_transposed_scratch(qmax=FP8_E4M3_MAX)
+            dx = fused_fp8_cublaslt_matmul(
+                dy_2d,
+                w_t_fp8,
+                dy_scale.reshape(-1),
+                w_t_sc,
+                out_dtype=out_dtype,
+                out_bhtd=out_bhtd,
+                use_fast_accum=True,
             )
             return dx if out_bhtd is not None else dx.view(*orig_shape[:-1], self.in_features)
 
@@ -1935,7 +2748,7 @@ class FastW4A8Linear(nn.Module):
                     return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
                 return dx_2d.view(*orig_shape[:-1], self.in_features)
             if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
-                dx = fused_int8_splitk_l2_matmul(
+                dx = fused_int8_splitk_v5(
                     dy_2d,
                     w_t_i8,
                     dy_scale.reshape(-1),
@@ -1964,7 +2777,7 @@ class FastW4A8Linear(nn.Module):
                     return dx_2d.view(B, T, H, D).transpose(1, 2).contiguous()
                 return dx_2d.view(*orig_shape[:-1], self.in_features)
             if dy_2d.is_cuda and 16 <= M <= 256 and self.out_features >= 64 and self.in_features >= 64:
-                dx = fused_int8_splitk_l2_matmul(
+                dx = fused_int8_splitk_v5(
                     dy_2d,
                     w_i8_t,
                     dy_scale.reshape(-1),
@@ -1988,7 +2801,7 @@ class FastW4A8Linear(nn.Module):
                 and self.in_features >= 32
             ):
                 s_t_gn = self._get_transposed_w4_scale_gn()
-                dx = fused_w4a8_coalesced_splitk_l2_matmul(
+                dx = fused_w4a8_splitk_v5(
                     dy_2d,
                     p_t,
                     dy_scale.reshape(-1),
