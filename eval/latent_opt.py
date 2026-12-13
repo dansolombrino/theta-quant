@@ -28,6 +28,7 @@ from torch.func import functional_call
 from .reconstruction import _maybe_apply_theta_kernels
 
 DEFAULT_SEEDS: tuple[int, ...] = (2001, 2002, 2003)
+OFFICIAL_10_SEEDS: tuple[int, ...] = tuple(range(2000, 2010))
 DEFAULT_TARGET_ACC: float = 66.0
 DEFAULT_BATCH_SIZE: int = 128
 DEFAULT_MAX_STEPS: int = 10_000
@@ -936,6 +937,11 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--variant", default="", help="Variant label.")
     p.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     p.add_argument("--seeds", type=int, nargs="+", default=list(DEFAULT_SEEDS))
+    p.add_argument(
+        "--official-10-seeds",
+        action="store_true",
+        help="Use the exact 10 official Blog §5.4 seeds (2000..2009), overriding --seeds.",
+    )
     p.add_argument("--target-acc", type=float, default=DEFAULT_TARGET_ACC)
     p.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE)
     p.add_argument("--max-steps", type=int, default=DEFAULT_MAX_STEPS)
@@ -980,10 +986,11 @@ def main() -> None:
             pipeline = WeightSpacePipeline.from_pretrained(args.checkpoint, **load_kwargs)
     else:
         pipeline = WeightSpacePipeline.from_pretrained(args.checkpoint, **load_kwargs)
+    seeds = OFFICIAL_10_SEEDS if args.official_10_seeds else tuple(args.seeds)
     result = run_latent_opt_eval(
         pipeline,
         device=args.device,
-        seeds=tuple(args.seeds),
+        seeds=seeds,
         target_acc=args.target_acc,
         batch_size=args.batch_size,
         max_steps=args.max_steps,

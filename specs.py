@@ -21,6 +21,7 @@ EVAL_EXCLUSION_PATTERNS: tuple[str, ...] = (
     "weightspacelabs/eval-zoo-resnet18-cifar100",
     "weightspacelabs/eval-zoo-vit-cifar10",
     "weightspacelabs/eval-zoo-gpt2-lm1b",
+    "vit_small_patch16_224.augreg_in1k",
     "WinKawaks/vit-small-patch16-224",
     "torchvision:resnet18",
     "torchvision:resnet50",

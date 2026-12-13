@@ -632,5 +632,80 @@ With the full `theta-3B` encoder + decoder resident on a 24 GB RTX 4090 (`bs=8, 
 | **`int8-v5`** | **3/3** | **`4,100`** / `4,117` (`3480 / 4100 / 4770`) | **5.52** | **5.68× / 6.34×** | 4.09 GiB |
 | **`nvfp4-v5-native`** | **3/3** | **`3,910`** / **`4,113`** (`3880 / 3910 / 4550`, *−660 mean vs v4!*) | **6.60** | **4.75× / 5.30×** | **3.72 GiB** |
 
+---
+
+## 11. Official Blog-Aligned Evaluations (§5.2–§5.5), 210/210 10-Seed Latent Opt & Scope Audit
+
+An audit of our earlier v1–v5 evaluation runs (`benchmarks/recon/`, `benchmarks/latent_opt/`) against Weight Space Labs' [Theta Blog](https://weightspacelabs.ai/theta/) and official release notebooks (`refine.ipynb`, `train.ipynb`) identified two concrete bugs in the 7-network harness plus two coverage gaps:
+1. **`vit_s_imagenet` checkpoint mismatch:** Earlier runs loaded HF `WinKawaks/vit-small-patch16-224` (`0.3% → 0.8%` refined even in FP32, masking quantization error on ImageNet ViT-S) instead of `refine.ipynb`'s `timm` `vit_small_patch16_224.augreg_in1k` (`152/152` direct LAPE hits, `~30.6%` FP32 refined).
+2. **`gpt2_lm1b` tied-weight duplication:** Passing raw `GPT2LMHeadModel.state_dict()` encoded both `transformer.wte.weight` and tied `lm_head.weight` (`14.19M` floats / `53` windows) instead of the `76` unique tensors (`7.75M` params / `29` windows) stored in `weightspacelabs/eval-zoo-gpt2-lm1b`.
+3. **Latent optimization seed count:** Earlier runs used 3 seeds (`2001–2003`) instead of the blog's 10 official seeds (`2000–2009`).
+4. **Blog §5.5 KL latent-space smoothness:** Not previously measured.
+
+We fixed `eval/reconstruction.py` (with `vit_small_patch16_224.augreg_in1k` added to `EVAL_EXCLUSION_PATTERNS` in `specs.py`; already disjoint from the calibration corpus), added `--official-10-seeds` to `eval/latent_opt.py`, implemented `eval/smoothness.py`, and executed the full aligned suite on dedicated RTX 3090 (SM 8.6) GPUs (`benchmarks/recon_aligned/`, `benchmarks/latent_opt_10seed/`, `benchmarks/smoothness/`).
+
+### 11.1 Aligned 7-Network 10-Step Refinement (`theta-3B`, [`benchmarks/recon_aligned/`](../benchmarks/recon_aligned/))
+
+| Variant (`theta-3B`) | RN18 C10 | RN18 C100 | ViT-S C10 | RN18 IN | RN50 IN | **ViT-S IN** | **6-Net Vision Avg ↑** | Δ vs BF16 / FP32 | **GPT-2 LM1B NLL ↓** | 128-d Emb Cos ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Official Blog FP32* | *83.0→84.4* | *60.3→65.4* | *73.3→81.8* | *52.3→62.4* | *60.4→67.4* | *0.8→30.6* | *55.0 → 65.3%* | — | *6.49 → 5.75* | — |
+| `fp32` *(aligned)* | 83.0→84.1 | 61.0→66.3 | 72.9→81.9 | 52.4→62.3 | 60.0→67.7 | **0.9→30.6** | **55.04 → 65.47%** | +0.44 / 0.00 pp | 6.73 → **6.40** | 1.0000 |
+| `bf16` *(aligned)* | 83.5→84.3 | 61.6→66.0 | 73.2→81.9 | 52.5→62.1 | 60.4→67.3 | **0.8→28.5** | **55.32 → 65.03%** | 0.00 / -0.44 pp | 6.78 → **6.40** | 0.9987 |
+| **`int8-v5`** *(3.88×)* | 82.9→84.2 | 61.3→65.7 | 73.9→81.5 | 52.3→61.9 | 59.5→66.9 | **0.8→29.5** | **55.12 → 64.96%** | **-0.07 / -0.51 pp** | 6.74 → **6.41** | **0.9849** |
+| **`fp8`** *(3.88×)* | 83.4→84.2 | 60.7→65.5 | 73.2→81.9 | 51.8→62.4 | 59.6→67.6 | **0.7→27.4** | **54.89 → 64.82%** | **-0.21 / -0.65 pp** | **6.74 → 6.38** | 0.9554 |
+| **`w4a16-v5-w4a8`** *(7.15×)* | 83.2→84.3 | 62.4→65.3 | 74.2→80.5 | 50.9→61.5 | 57.1→66.2 | **1.1→25.9** | **54.82 → 63.96%** | -1.07 / -1.51 pp | 7.06 → **6.45** | 0.9212 |
+| **`nvfp4-v5-native`** *(6.61×)* | 82.6→83.8 | 61.0→65.6 | 71.3→80.8 | 49.2→61.8 | 57.1→66.6 | **0.9→23.9** | **53.68 → 63.75%** | -1.28 / -1.72 pp | 7.11 → **6.46** | 0.9428 |
+
+*Key insight:* Fixing `vit_s_imagenet` brings FP32 to `30.59%` (matching the blog's `30.6%` to `0.01 pp`) and `65.47%` 6-net Vision average (blog: `65.3%`), turning ImageNet ViT-S into the sharpest discriminator of quantization precision: 8-bit (`int8-v5`, `fp8`) remains virtually lossless (`-0.07` to `-0.21 pp` vs BF16, with `int8-v5` beating BF16 by `+1.00 pp` on `vit_s_imagenet`), while 4-bit (`w4a16-v5-w4a8`, `nvfp4-v5-native`) shows an honest `-1.07` / `-1.28 pp` trade-off vs BF16 (`-2.6` / `-4.6 pp` on `vit_s_imagenet`) at ~7× compression.
+
+### 11.2 Complete 10-Seed (`2000–2009`) CIFAR-10 `SmallCNN` Results — 210 / 210 Seeds Converged ([`benchmarks/latent_opt_10seed/`](../benchmarks/latent_opt_10seed/))
+
+Paired 10-seed weight-space Adam baseline (`lr=0.003`, `shell_steps=1500` on latent runs per `train.ipynb`): median **`8,180`** steps (mean `8,370`; blog: `7,934`):
+
+| Backbone | Variant | Seeds Reached | Median Steps ↓ | Mean Steps ↓ | Speedup vs 10-Seed Adam ↑ | RTX 3090 `ms/step` ↓ |
+|---|---|---:|---:|---:|---:|---:|
+| **`theta-3B`** | `fp32` | 10/10 | 4,065 | 4,276 | 2.01× | 62.10 |
+| **`theta-3B`** | `bf16` | 10/10 | 4,215 | 4,582 | 1.94× | 23.87 |
+| **`theta-3B`** | **`fp8`** | **10/10** | **3,785** | 4,178 | **2.16×** | 23.01 *(deq SM86)* |
+| **`theta-3B`** | **`int8-v5`** | **10/10** | **4,060** | **4,019** | **2.01×** | **10.02** |
+| **`theta-3B`** | **`w4a16-v5-w4a8`** | **10/10** | **4,045** | 4,146 | **2.02×** | **10.06** |
+| **`theta-3B`** | **`nvfp4`** *(drop-in)* | **10/10** | 4,230 | 4,376 | 1.93× | 22.84 |
+| **`theta-3B`** | **`nvfp4-v5-native`** | **10/10** | 4,345 | 4,345 | 1.88× | 14.56 |
+| **`theta-1B`** | `fp32` | 10/10 | 4,435 | 4,657 | 1.84× | 23.99 |
+| **`theta-1B`** | `bf16` | 10/10 | 4,525 | 4,760 | 1.81× | 25.54 |
+| **`theta-1B`** | **`nvfp4`** *(drop-in)* | **10/10** | **4,635** | **4,572** | **1.76×** | 25.34 |
+| **`theta-1B`** | **`int8-v5`** | **10/10** | 4,705 | 4,854 | 1.74× | **4.13** |
+| **`theta-1B`** | **`fp8`** | **10/10** | 4,975 | 5,053 | 1.64× | 26.27 *(deq SM86)* |
+| **`theta-1B`** | **`w4a16-v5-w4a8`** | **10/10** | 5,080 | 5,375 | 1.61× | **4.75** |
+| **`theta-1B`** | **`nvfp4-v5-native`** | **10/10** | 5,250 | 5,506 | 1.56× | 6.47 |
+| **`theta-200M`** | `fp32` *(blog: 2,822 / 2.81×)* | 10/10 | **2,845** | 2,973 | **2.88×** | 13.62 |
+| **`theta-200M`** | `bf16` | 10/10 | 3,220 | 3,220 | 2.54× | 14.18 |
+| **`theta-200M`** | **`fp8`** | **10/10** | **2,995** | 3,031 | **2.73×** | 14.60 *(deq SM86)* |
+| **`theta-200M`** | **`nvfp4`** *(drop-in)* | **10/10** | **3,030** | 3,031 | **2.70×** | 14.04 |
+| **`theta-200M`** | **`w4a16-v5-w4a8`** | **10/10** | 3,230 | 3,330 | 2.53× | **1.84** |
+| **`theta-200M`** | **`int8-v5`** | **10/10** | 3,290 | 3,297 | 2.49× | **1.68** |
+| **`theta-200M`** | **`nvfp4-v5-native`** | **10/10** | 3,450 | 3,450 | 2.37× | **2.26** |
+
+### 11.3 Blog §5.5 KL Latent-Space Smoothness (`theta-3B`, [`benchmarks/smoothness/`](../benchmarks/smoothness/))
+
+ImageNet-1k ResNet-18 window 0 (first 41 tensors, `conv1.weight`–`layer2.1.conv1.weight`), 21 Gaussian noise levels `a ∈ [0.00, 0.40]`, full 50,000 validation images, `bn_recalib_samples=512`, shared deterministic noise `eps` (`seed=0`):
+
+| Variant (`theta-3B`) | Latent RMS `σ` | `a = 0.00` | `a = 0.10` | `a = 0.20` | `a = 0.30` | `a = 0.40` | Normalized AUC ↑ | Δ AUC vs FP32 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| *Official Blog §5.5 (w/ KL)* | *0.95* | *66.2%* | *62.8%* | *46.8%* | *9.3%* | *~0.1%* | — | — |
+| *Official Blog §5.5 (no KL)* | *1.68* | *64.2%* | *57.5%* | *29.2%* | *2.2%* | *~0.1%* | — | — |
+| `fp32` | 0.9522 | 65.91% | 62.61% | 46.97% | 9.96% | 0.56% | **38.26%** | — |
+| `bf16` | 0.9522 | 65.87% | 62.53% | 46.84% | 10.78% | 0.57% | **38.43%** | +0.17 pp |
+| **`int8-v5`** *(3.88×)* | 0.9508 | **66.28%** | **62.82%** | 46.57% | 10.08% | 0.57% | **38.08%** | -0.18 pp |
+| **`fp8`** *(3.88×)* | 0.9487 | 65.59% | 62.60% | 46.63% | 9.31% | 0.53% | **38.04%** | -0.22 pp |
+| **`w4a16-v5-w4a8`** *(7.15×)* | 0.9328 | 64.94% | 61.85% | **47.63%** | **13.00%** | 0.67% | **39.02%** | **+0.76 pp** |
+| **`nvfp4-v5-native`** *(6.61×)* | 0.9477 | 64.70% | 60.90% | 45.68% | 9.56% | 0.51% | **37.24%** | -1.02 pp |
+
+### 11.4 Explicit Scope Disclosure vs. Original Blog
+
+- **Covered directly:** Blog §5.2–§5.3 7-network reconstruction & 10-step refinement (`timm` `vit_small_patch16_224.augreg_in1k`, deduplicated 7.75M `gpt2_lm1b` on 256 LM1B blocks verified within `0.0001` NLL of the full 8,539-block test split: `4.6818` vs `4.6817`, full 50k ImageNet val & 10k CIFAR test), Blog §5.4 `SmallCNN` CIFAR-10 across all 10 official seeds (`2000–2009`, `shell_steps=1500` per `train.ipynb`), and Blog §5.5 21-level ResNet-18 window-0 smoothness sweep.
+- **Not run / proxied:** Blog §5.1 50,000-model 1-NN retrieval (proxied via 128-d pooled embedding cosine vs. FP32 on the 7 eval networks), Blog §5.3 50/200-step refinement curves & 50k-model $R^2$ sweep, and Blog §5.4 Tiny ViT (CIFAR-10) and Higgs MLP tasks (plus plain `shell_steps=0` multi-backbone table). CIFAR ResNet-18 zoo evaluations use `model_00/epoch_025` (CIFAR-10, `85.53%`) and `model_00/epoch_060` (CIFAR-100, `74.04%`) from the official `eval-zoo-resnet18-cifar*` repos.
+
+
 
 

@@ -218,6 +218,57 @@ Full-step `GraphedLatentOptStep` across 3,000–5,000+ consecutive quantized bac
 
 Ampere RTX 3090 3-seed proofs also reach **3/3 seeds** on `theta-1B` (`nvfp4-v4-native` `5.45 ms/step`, `w4a16-v4-w4a8` `5.58 ms/step`) and `theta-200M` (both `2.03 ms/step`). See [`docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md`](docs/QUANTIZED_BACKWARD_AND_REFINEMENT.md) for the complete 15/15 baseline tables across all 3 backbones.
 
+### 5. Official Blog-Aligned Evaluations (§5.2–§5.5): Fixed ViT-S/GPT-2, 10-Seed `SmallCNN` (210/210), & KL Smoothness
+
+To match Weight Space Labs' official [Theta Blog](https://weightspacelabs.ai/theta/) and release notebooks (`refine.ipynb`, `train.ipynb`) directly — fixing two divergences present in the earlier v1–v5 `benchmarks/recon/` runs (where HF `WinKawaks/vit-small-patch16-224` stalled at `0.8%` even in FP32 and `GPT2LMHeadModel.state_dict()` duplicated tied `lm_head.weight`) — we aligned `eval/reconstruction.py` (`timm` `vit_small_patch16_224.augreg_in1k`, deduplicated 7.75M `gpt2_lm1b`), expanded `eval/latent_opt.py` to all **10 official seeds (`2000–2009`)**, and added **Blog §5.5 latent-space smoothness (`eval/smoothness.py`)**. All aligned runs were executed on RTX 3090 (SM 8.6):
+
+#### 5.1 Aligned 7-Network 10-Step Refinement (`theta-3B`, [`benchmarks/recon_aligned/`](benchmarks/recon_aligned/))
+
+| Variant (`theta-3B`) | 6-Net Vision Avg (Step 0 → 10) ↑ | Δ vs BF16 / FP32 | `vit_s_imagenet` (Step 0 → 10) ↑ | `gpt2_lm1b` NLL (Step 0 → 10) ↓ | 128-d Emb Cos ↑ |
+|---|---:|---:|---:|---:|---:|
+| *Official Blog FP32* | *55.0% → 65.3%* | — | *0.8% → 30.6%* | *6.49 → 5.75* | — |
+| `fp32` *(aligned)* | 55.04% → **65.47%** | +0.44 / 0.00 pp | 0.94% → **30.59%** | 6.73 → **6.40** | 1.0000 |
+| `bf16` *(aligned)* | 55.32% → **65.03%** | 0.00 / -0.44 pp | 0.76% → **28.54%** | 6.78 → **6.40** | 0.9987 |
+| **`int8-v5`** *(3.88×, true INT8)* | **55.12% → 64.96%** | **-0.07 / -0.51 pp** | **0.78% → 29.54%** *(+1.00 pp vs BF16)* | 6.74 → **6.41** | **0.9849** |
+| **`fp8`** *(3.88×, Block-128)* | **54.89% → 64.82%** | **-0.21 / -0.65 pp** | **0.66% → 27.39%** | **6.74 → 6.38** | 0.9554 |
+| **`w4a16-v5-w4a8`** *(7.15×, 4-bit)* | 54.82% → **63.96%** | -1.07 / -1.51 pp | 1.11% → **25.90%** | 7.06 → **6.45** | 0.9212 |
+| **`nvfp4-v5-native`** *(6.61×, 4-bit)* | 53.68% → **63.75%** | -1.28 / -1.72 pp | 0.87% → **23.95%** | 7.11 → **6.46** | 0.9428 |
+
+*Fixing `vit_s_imagenet` brings FP32 to `30.59%` (within `0.01 pp` of the blog's `30.6%`) and `65.47%` 6-net avg (blog: `65.3%`), exposing real quantization sensitivity on ImageNet ViT-S: 8-bit (`int8-v5`, `fp8`) stays within `-0.07` to `-0.21 pp` of BF16, while 4-bit (`w4a16-v5-w4a8`, `nvfp4-v5-native`) trades `-1.07` / `-1.28 pp` vs BF16 for ~7× compression.*
+
+#### 5.2 Full 10-Seed (`2000–2009`) CIFAR-10 `SmallCNN` Latent Optimization ([`benchmarks/latent_opt_10seed/`](benchmarks/latent_opt_10seed/))
+
+All **210 / 210** individual runs across **3 backbones × 7 variants × 10 official seeds** reach `66.0%` test accuracy (`shell_steps=1500` per `train.ipynb`; paired 10-seed weight-space Adam median = **`8,180`** steps, blog: `7,934`):
+
+| Variant | `theta-3B` Median Steps (vs Adam) | `theta-1B` Median Steps (vs Adam) | `theta-200M` Median Steps (vs Adam) | Seeds Reached |
+|---|---:|---:|---:|---:|
+| `fp32` *(baseline)* | 4,065 (`2.01×`) | 4,435 (`1.84×`) | **2,845 (`2.88×`)** *(blog: 2,822 / 2.81×)* | **30/30** |
+| `bf16` | 4,215 (`1.94×`) | 4,525 (`1.81×`) | 3,220 (`2.54×`) | **30/30** |
+| **`fp8`** | **3,785 (`2.16×`)** | 4,975 (`1.64×`) | **2,995 (`2.73×`)** | **30/30** |
+| **`int8-v5`** | **4,060 (`2.01×`)** | 4,705 (`1.74×`) | 3,290 (`2.49×`) | **30/30** |
+| **`w4a16-v5-w4a8`** | **4,045 (`2.02×`)** | 5,080 (`1.61×`) | 3,230 (`2.53×`) | **30/30** |
+| **`nvfp4`** *(drop-in)* | 4,230 (`1.93×`) | **4,635 (`1.76×`)** | **3,030 (`2.70×`)** | **30/30** |
+| **`nvfp4-v5-native`** | 4,345 (`1.88×`) | 5,250 (`1.56×`) | 3,450 (`2.37×`) | **30/30** |
+
+#### 5.3 Blog §5.5 KL Latent-Space Smoothness Under Noise (`theta-3B`, [`benchmarks/smoothness/`](benchmarks/smoothness/))
+
+Exact Blog §5.5 protocol: encode ResNet-18 ImageNet window 0 (first 41 tensors, `conv1.weight`–`layer2.1.conv1.weight`), perturb `z_a = (1 - a)·z0 + a·σ·ε` across 21 noise levels `a ∈ [0.00, 0.40]`, decode window 0 only, recalibrate BN (512 images), and evaluate full 50k ImageNet-1k validation top-1:
+
+| Variant (`theta-3B`) | Latent RMS `σ` | `a = 0.00` | `a = 0.10` | `a = 0.20` | `a = 0.30` | `a = 0.40` | Normalized AUC ↑ |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| *Official Blog §5.5 (`theta-3B` w/ KL)* | *0.95* | *66.2%* | *62.8%* | *46.8%* | *9.3%* | *~0.1%* | — |
+| *Official Blog §5.5 (`theta-3B` no KL)* | *1.68* | *64.2%* | *57.5%* | *29.2%* | *2.2%* | *~0.1%* | — |
+| `fp32` | 0.9522 | 65.91% | 62.61% | 46.97% | 9.96% | 0.56% | **38.26%** |
+| `bf16` | 0.9522 | 65.87% | 62.53% | 46.84% | 10.78% | 0.57% | **38.43%** |
+| **`int8-v5`** *(3.88×)* | 0.9508 | **66.28%** | **62.82%** | 46.57% | 10.08% | 0.57% | **38.08%** |
+| **`fp8`** *(3.88×)* | 0.9487 | 65.59% | 62.60% | 46.63% | 9.31% | 0.53% | **38.04%** |
+| **`w4a16-v5-w4a8`** *(7.15×)* | 0.9328 | 64.94% | 61.85% | **47.63%** | **13.00%** | 0.67% | **39.02%** |
+| **`nvfp4-v5-native`** *(6.61×)* | 0.9477 | 64.70% | 60.90% | 45.68% | 9.56% | 0.51% | **37.24%** |
+
+Every quantized checkpoint — including ~7× smaller 4-bit formats — preserves Theta's smooth KL-regularized latent manifold (`45.7–47.6%` at `a=0.20`, vs. `29.2%` without KL).
+
+> **Evaluation scope note vs. the original Theta blog:** We cover Blog **§5.2–§5.3** (all 7 networks at 10 steps; 50/200-step curves and 50k-model $R^2$ sweep omitted; LM1B uses 256 × 1,024-token blocks, verified within `0.0001` NLL of the full 8,539-block test split: `4.6818` vs `4.6817`), Blog **§5.4** (`SmallCNN` CIFAR-10 across all 10 seeds `2000–2009` with `train.ipynb`'s `shell_steps=1500`; Tiny ViT and Higgs MLP tasks omitted), and Blog **§5.5** (exact 21-level ResNet-18 window-0 noise sweep). For Blog **§5.1**, we report 128-d pooled embedding cosine vs. FP32 on the 7 eval networks rather than re-embedding all 50,000 training models. Earlier v1–v5 timing/accuracy tables in §0/§3/§4 (`benchmarks/recon/`, `benchmarks/latent_opt/`) are preserved as originally measured on RTX 4090 (pre-alignment `WinKawaks` ViT-S / 3-seed protocol) with apples-to-apples FP32/BF16 baselines in the same harness.
+
 ---
 
 ## Quantization Architecture & Leak-Free Calibration
@@ -230,7 +281,7 @@ Only the core encoder and decoder Transformer block attention/MLP linears (`c_at
 - Gaussian latent sampler (`sampler.fc_mean`, `sampler.fc_std`)
 
 ### Zero-Leakage Weight-Space Calibration Corpus
-Calibration uses 128 fixed-seed (`seed=42`) weight windows sampled from 26 open-weight models across 4 architecture families (8 ViTs, 6 language transformers, 6 CNNs, 6 small networks; 25% AdaLN-conditioned; 0 missing LAPE keys; full SHA-256 provenance in [`benchmarks/calibration_manifest.json`](benchmarks/calibration_manifest.json)). Every source is checked against `check_no_eval_leakage(...)` to guarantee zero overlap with Weight Space Labs' 7-network evaluation suite (`eval-zoo-*`, `WinKawaks/vit-small-patch16-224`, `torchvision:resnet18/50`, `SmallCNN`).
+Calibration uses 128 fixed-seed (`seed=42`) weight windows sampled from 26 open-weight models across 4 architecture families (8 ViTs, 6 language transformers, 6 CNNs, 6 small networks; 25% AdaLN-conditioned; 0 missing LAPE keys; full SHA-256 provenance in [`benchmarks/calibration_manifest.json`](benchmarks/calibration_manifest.json)). Every source is checked against `check_no_eval_leakage(...)` to guarantee zero overlap with Weight Space Labs' 7-network evaluation suite (`eval-zoo-*`, `vit_small_patch16_224.augreg_in1k`, `WinKawaks/vit-small-patch16-224`, `torchvision:resnet18/50`, `SmallCNN`).
 
 ---
 
@@ -251,9 +302,10 @@ python run_pipeline.py --stage export-gpu --backbones all --variants int8-w8a8,w
 # 3. Benchmark kernels on your GPU
 python run_pipeline.py --stage bench --backbones all --gpu-tag rtx4090 --device cuda
 
-# 4. Run Weight Space Labs' official Blog §5.2–§5.4 evaluation suite
+# 4. Run Weight Space Labs' Blog §5.2–§5.5 evaluation suite
 python run_pipeline.py --stage eval-recon --backbones all --variants all --include-fp32 --use-theta-kernels
-python run_pipeline.py --stage eval-lopt --backbones all --variants all --include-fp32 --use-theta-kernels
+python -m eval.latent_opt --checkpoint dansolombrino/theta-3B-int8-w8a8 --out lopt10.json --backbone theta-3B --official-10-seeds --use-theta-kernels
+python -m eval.smoothness --checkpoint dansolombrino/theta-3B-int8-w8a8 --out smooth.json --backbone theta-3B --use-theta-kernels
 
 # 5. Run the test suite (257 unit, kernel parity & integration tests)
 pytest -q tests/
@@ -275,9 +327,9 @@ theta-quant/
 │   └── bench.py         # Multi-workload CUDA-event microbenchmark harness
 ├── calibration/         # Leak-free weight-space calibration corpus builder & verifier
 ├── quantize/            # BF16, FineGrainedFP8, SmoothQuant+TorchAO INT8, AutoRound W4A16 & NVFP4 exporters
-├── eval/                # Official Blog §5.2–§5.4 7-network recon & GraphedLatentOptStep SmallCNN suite
+├── eval/                # Blog §5.2–§5.5 suite: aligned 7-net recon, 10-seed SmallCNN lopt, KL smoothness
 ├── cards/               # HF model card generator & Hub publisher
-├── benchmarks/          # Verified RTX 4090 (SM89), 3090 Ti/3080 Ti (SM86) & 2080 Ti (SM75) v1–v4 JSONs
+├── benchmarks/          # Verified RTX 4090/3090 Ti/3090/3080 Ti/2080 Ti JSONs (v1–v5, recon_aligned, latent_opt_10seed, smoothness)
 ├── docs/                # Technical deep dives (quantized backward & latent refinement analysis)
 ├── tests/               # 257 unit, PTX compile, live GPU parity & end-to-end integration tests
 ├── specs.py             # Shared architecture specs & eval-exclusion contract

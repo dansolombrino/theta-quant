@@ -37,7 +37,7 @@ from cards.publish import (
     publish_release,
     validate_release_dir,
 )
-from eval.latent_opt import SmallCNN, resolve_latent_lr
+from eval.latent_opt import OFFICIAL_10_SEEDS, SmallCNN, resolve_latent_lr
 from eval.reconstruction import (
     EVAL_NETWORK_NAMES,
     EVAL_NETWORK_SPECS,
@@ -48,6 +48,11 @@ from eval.reconstruction import (
     from_theta_vit_key,
     load_eval_network,
     to_theta_vit_key,
+)
+from eval.smoothness import (
+    DEFAULT_NOISE_LEVELS,
+    compute_smoothness_auc,
+    perturb_latent_window,
 )
 from specs import EVAL_EXCLUSION_PATTERNS, OFFICIAL_BACKBONES, RELEASE_VARIANTS, hf_repo_id
 
@@ -82,8 +87,8 @@ def theta3b_lape_store() -> LAPEStore:
         ("vit_s_cifar10", 152),
         ("resnet18_imagenet", 102),
         ("resnet50_imagenet", 267),
-        ("vit_s_imagenet", 200),
-        ("gpt2_lm1b", 77),
+        ("vit_s_imagenet", 152),
+        ("gpt2_lm1b", 76),
     ],
 )
 def test_lape_coverage_all_7_eval_networks(
@@ -107,27 +112,33 @@ def test_lape_coverage_all_7_eval_networks(
     assert missing == [], f"{net_name}: {len(missing)} missing LAPE keys, e.g. {missing[:5]}"
 
 
-def test_vit_s_imagenet_adapter_roundtrip_and_v5_regression_guard(
+def test_vit_s_imagenet_and_gpt2_tied_weight_adapter(
     theta3b_lape_store: LAPEStore,
 ) -> None:
-    """Verify WinKawaks/vit-small-patch16-224 adapter achieves 200/200 LAPE hits & exact roundtrip."""
-    model, adapter = load_eval_network("vit_s_imagenet")
-    assert isinstance(adapter, ThetaStateDictAdapter)
+    """Verify official timm ViT-S direct LAPE coverage, GPT-2 tied-weight dedup, and legacy ViT key mapping."""
+    vit_model, vit_adapter = load_eval_network("vit_s_imagenet")
+    assert vit_adapter is None
+    vit_sd = vit_model.state_dict()
+    vit_strs = [layer_string(k, tuple(v.shape)) for k, v in vit_sd.items() if v.is_floating_point()]
+    assert len(vit_strs) == 152
+    assert len(theta3b_lape_store.lookup(vit_strs)) == 152
 
-    # Confirm the adapter exposes canonical vit.encoder.layer.* keys (200/200 hits).
-    theta_sd = adapter.state_dict()
-    assert "vit.encoder.layer.0.attention.attention.query.weight" in theta_sd
-    assert "vit.encoder.layer.11.output.dense.bias" in theta_sd
-    assert not any(k.startswith("vit.layers.") for k in theta_sd)
+    gpt2_model, gpt2_adapter = load_eval_network("gpt2_lm1b")
+    assert isinstance(gpt2_adapter, ThetaStateDictAdapter)
+    theta_sd = gpt2_adapter.state_dict()
+    assert "lm_head.weight" not in theta_sd
+    assert "transformer.wte.weight" in theta_sd
+    assert len(theta_sd) == 76
+    assert sum(v.numel() for v in theta_sd.values() if v.is_floating_point()) == 7_753_856
 
-    # Verify round-trip back to live ViTForImageClassification state_dict is bit-for-bit identical.
-    restored_sd = adapter.to_wrapped_state_dict(theta_sd)
-    orig_sd = model.state_dict()
+    restored_sd = gpt2_adapter.to_wrapped_state_dict(theta_sd)
+    orig_sd = gpt2_model.state_dict()
     assert set(restored_sd.keys()) == set(orig_sd.keys())
+    assert torch.equal(restored_sd["lm_head.weight"], restored_sd["transformer.wte.weight"])
     for k, orig_t in orig_sd.items():
         assert torch.equal(restored_sd[k], orig_t), f"Mismatch on key {k}"
 
-    # Verify key mapping helpers are bijective and idempotent.
+    # Verify legacy HF ViT key mapping helpers remain bijective and idempotent.
     sample_v5 = "vit.layers.7.attention.q_proj.weight"
     sample_v4 = "vit.encoder.layer.7.attention.attention.query.weight"
     assert to_theta_vit_key(sample_v5) == sample_v4
@@ -135,11 +146,18 @@ def test_vit_s_imagenet_adapter_roundtrip_and_v5_regression_guard(
     assert from_theta_vit_key(sample_v4) == sample_v5
     assert from_theta_vit_key(sample_v5) == sample_v5
 
-    # Explicitly confirm why the adapter is needed on transformers>=5:
-    if any(k.startswith("vit.layers.") for k in orig_sd):
-        raw_strs = [layer_string(k, tuple(v.shape)) for k, v in orig_sd.items() if v.is_floating_point()]
-        raw_hits = theta3b_lape_store.lookup(raw_strs)
-        assert len(raw_hits) < len(raw_strs), "Expected raw transformers>=5 ViT keys to miss LAPEStore"
+
+def test_smoothness_helpers_and_official_10_seeds() -> None:
+    assert OFFICIAL_10_SEEDS == tuple(range(2000, 2010))
+    assert len(DEFAULT_NOISE_LEVELS) == 21
+    assert DEFAULT_NOISE_LEVELS[0] == pytest.approx(0.0)
+    assert DEFAULT_NOISE_LEVELS[-1] == pytest.approx(0.4)
+
+    z0 = torch.ones((4, 128))
+    eps = torch.full((4, 128), 2.0)
+    assert torch.allclose(perturb_latent_window(z0, eps, 0.0, 0.95), z0)
+    assert torch.allclose(perturb_latent_window(z0, eps, 1.0, 0.95), 0.95 * eps)
+    assert compute_smoothness_auc([0.0, 0.2, 0.4], [100.0, 50.0, 0.0]) == pytest.approx(50.0)
 
 
 def test_smallcnn_lape_coverage(theta3b_lape_store: LAPEStore) -> None:

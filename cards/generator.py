@@ -372,7 +372,7 @@ def _render_latent_opt_table(
 
     lines = [
         f"Evaluated on CIFAR-10 `SmallCNN` (target **{meta.get('target_acc', 66.0):.1f}%** test accuracy, "
-        f"seeds `{seeds_str}`, shell steps `{meta.get('shell_steps', 1500)}`, latent LR `{meta.get('latent_lr', '—')}`).",
+        f"seeds `{seeds_str}`, `shell_steps={meta.get('shell_steps', 1500)}` per `train.ipynb`, latent LR `{meta.get('latent_lr', '—')}`).",
         "",
         "| Optimizer | Median Steps to 66% ↓ | Speedup over Adam ↑ | Step Latency (ms/step) ↓ | Peak VRAM (GiB) ↓ |",
         "|---|---:|---:|---:|---:|",
@@ -703,9 +703,10 @@ def generate_model_card(
             f"### {sec_idx}. 7-Network Reconstruction, 10-Step Latent Refinement & Embedding Preservation (Blog §5.2–§5.3)\n\n"
             f'Evaluated directly through unmodified `WeightSpacePipeline.from_pretrained("{repo_id}")` '
             + ("accelerated with `theta_kernels.accelerate_theta` " if is_kernels_eval else "")
-            + "following Weight Space Labs' official `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
-            "on 512 training images for ResNets) and `embed.ipynb` (128-d mean-pooled valid-token latent embedding "
-            "cosine similarity vs FP32, compared apples-to-apples against our measured FP32 baseline in the same harness).\n\n"
+            + "following Weight Space Labs' `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
+            "on 512 training images for ResNets, `timm` `vit_small_patch16_224.augreg_in1k`, deduplicated 7.75M `gpt2_lm1b` "
+            "on 256 LM1B blocks) and `embed.ipynb` (128-d mean-pooled valid-token latent embedding cosine similarity vs FP32, "
+            "compared apples-to-apples against our measured FP32 baseline in the same harness).\n\n"
             + _render_reconstruction_table(
                 backbone,
                 eval_results,

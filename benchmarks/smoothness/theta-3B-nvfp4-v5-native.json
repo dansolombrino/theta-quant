@@ -1,0 +1,115 @@
+{
+  "schema_version": "theta-hf-smoothness-v1",
+  "metadata": {
+    "checkpoint": "dansolombrino/theta-3B-nvfp4",
+    "backbone": "theta-3B",
+    "variant": "nvfp4-v5-native",
+    "device": "cuda:0",
+    "gpu_name": "NVIDIA GeForce RTX 3090",
+    "use_theta_kernels": true,
+    "bn_recalib_samples": 512,
+    "max_imagenet_samples": null,
+    "seed": 0,
+    "num_windows_total": 23,
+    "window0_valid_tokens": 2048
+  },
+  "summary": {
+    "original_top1": 69.758,
+    "latent_rms_sigma": 0.947738,
+    "num_levels": 21,
+    "mean_top1_acc": 37.023,
+    "normalized_auc": 37.2441,
+    "top1_at_0.00": 64.698,
+    "top1_at_0.10": 60.896,
+    "top1_at_0.20": 45.682,
+    "top1_at_0.30": 9.562,
+    "top1_at_0.40": 0.506,
+    "total_wall_time_s": 902.61
+  },
+  "curve": [
+    {
+      "a": 0.0,
+      "top1_acc": 64.698
+    },
+    {
+      "a": 0.02,
+      "top1_acc": 64.374
+    },
+    {
+      "a": 0.04,
+      "top1_acc": 63.76
+    },
+    {
+      "a": 0.06,
+      "top1_acc": 63.408
+    },
+    {
+      "a": 0.08,
+      "top1_acc": 62.386
+    },
+    {
+      "a": 0.1,
+      "top1_acc": 60.896
+    },
+    {
+      "a": 0.12,
+      "top1_acc": 59.594
+    },
+    {
+      "a": 0.14,
+      "top1_acc": 56.876
+    },
+    {
+      "a": 0.16,
+      "top1_acc": 54.426
+    },
+    {
+      "a": 0.18,
+      "top1_acc": 50.394
+    },
+    {
+      "a": 0.2,
+      "top1_acc": 45.682
+    },
+    {
+      "a": 0.22,
+      "top1_acc": 38.948
+    },
+    {
+      "a": 0.24,
+      "top1_acc": 31.216
+    },
+    {
+      "a": 0.26,
+      "top1_acc": 23.716
+    },
+    {
+      "a": 0.28,
+      "top1_acc": 15.378
+    },
+    {
+      "a": 0.3,
+      "top1_acc": 9.562
+    },
+    {
+      "a": 0.32,
+      "top1_acc": 5.89
+    },
+    {
+      "a": 0.34,
+      "top1_acc": 3.158
+    },
+    {
+      "a": 0.36,
+      "top1_acc": 1.702
+    },
+    {
+      "a": 0.38,
+      "top1_acc": 0.914
+    },
+    {
+      "a": 0.4,
+      "top1_acc": 0.506
+    }
+  ]
+}

@@ -1,0 +1,115 @@
+{
+  "schema_version": "theta-hf-smoothness-v1",
+  "metadata": {
+    "checkpoint": "dansolombrino/theta-3B-fp8",
+    "backbone": "theta-3B",
+    "variant": "fp8",
+    "device": "cuda:0",
+    "gpu_name": "NVIDIA GeForce RTX 3090",
+    "use_theta_kernels": false,
+    "bn_recalib_samples": 512,
+    "max_imagenet_samples": null,
+    "seed": 0,
+    "num_windows_total": 23,
+    "window0_valid_tokens": 2048
+  },
+  "summary": {
+    "original_top1": 69.758,
+    "latent_rms_sigma": 0.948729,
+    "num_levels": 21,
+    "mean_top1_acc": 37.8016,
+    "normalized_auc": 38.0388,
+    "top1_at_0.00": 65.588,
+    "top1_at_0.10": 62.6,
+    "top1_at_0.20": 46.628,
+    "top1_at_0.30": 9.31,
+    "top1_at_0.40": 0.526,
+    "total_wall_time_s": 898.75
+  },
+  "curve": [
+    {
+      "a": 0.0,
+      "top1_acc": 65.588
+    },
+    {
+      "a": 0.02,
+      "top1_acc": 65.486
+    },
+    {
+      "a": 0.04,
+      "top1_acc": 65.062
+    },
+    {
+      "a": 0.06,
+      "top1_acc": 64.672
+    },
+    {
+      "a": 0.08,
+      "top1_acc": 63.706
+    },
+    {
+      "a": 0.1,
+      "top1_acc": 62.6
+    },
+    {
+      "a": 0.12,
+      "top1_acc": 60.836
+    },
+    {
+      "a": 0.14,
+      "top1_acc": 58.484
+    },
+    {
+      "a": 0.16,
+      "top1_acc": 55.634
+    },
+    {
+      "a": 0.18,
+      "top1_acc": 51.768
+    },
+    {
+      "a": 0.2,
+      "top1_acc": 46.628
+    },
+    {
+      "a": 0.22,
+      "top1_acc": 40.07
+    },
+    {
+      "a": 0.24,
+      "top1_acc": 32.692
+    },
+    {
+      "a": 0.26,
+      "top1_acc": 23.95
+    },
+    {
+      "a": 0.28,
+      "top1_acc": 16.218
+    },
+    {
+      "a": 0.3,
+      "top1_acc": 9.31
+    },
+    {
+      "a": 0.32,
+      "top1_acc": 5.4
+    },
+    {
+      "a": 0.34,
+      "top1_acc": 2.84
+    },
+    {
+      "a": 0.36,
+      "top1_acc": 1.516
+    },
+    {
+      "a": 0.38,
+      "top1_acc": 0.848
+    },
+    {
+      "a": 0.4,
+      "top1_acc": 0.526
+    }
+  ]
+}

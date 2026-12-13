@@ -11,9 +11,10 @@ Evaluated networks (strictly held out from all quantization calibration):
 3. ``vit_s_cifar10``     — unseen ``weightspacelabs/eval-zoo-vit-cifar10`` (model_00/epoch_100)
 4. ``resnet18_imagenet`` — ``torchvision.models.resnet18(weights="IMAGENET1K_V1")``
 5. ``resnet50_imagenet`` — ``torchvision.models.resnet50(weights="IMAGENET1K_V1")``
-6. ``vit_s_imagenet``    — ``WinKawaks/vit-small-patch16-224`` (mapped bijectively to
-                           canonical ``vit.encoder.layer.*`` LAPE keys on transformers>=5)
-7. ``gpt2_lm1b``         — unseen ``weightspacelabs/eval-zoo-gpt2-lm1b`` (model_00/step_10000)
+6. ``vit_s_imagenet``    — ``timm.create_model("vit_small_patch16_224.augreg_in1k", pretrained=True)``
+                           (exact ``notebooks/refine.ipynb`` checkpoint, 152/152 direct LAPE hits)
+7. ``gpt2_lm1b``         — unseen ``weightspacelabs/eval-zoo-gpt2-lm1b`` (model_00/step_10000;
+                           76 unique tensors / 7.75M params with tied ``lm_head.weight`` deduplicated)
 """
 
 from __future__ import annotations
@@ -245,19 +246,31 @@ def _canonical_vit_order_key(theta_key: str) -> tuple[int, int, int, str]:
 class ThetaStateDictAdapter(nn.Module):
     """Thin ``nn.Module`` adapter exposing canonical Theta LAPE keys for ``WeightSpacePipeline.encode``.
 
-    Used for ``WinKawaks/vit-small-patch16-224`` under ``transformers >= 5.0``, where
-    ``ViTForImageClassification`` renames ``vit.encoder.layer.*`` to ``vit.layers.*`` while
-    Theta's bundled ``LAPEStore`` indexes ``vit.encoder.layer.*`` (200/200 hits vs 8/200).
+    Supports:
+    - Key remapping (e.g. ``WinKawaks/vit-small-patch16-224`` under ``transformers >= 5.0``).
+    - Tied-weight deduplication via ``drop_keys`` + ``tie_map`` (e.g. ``GPT2LMHeadModel``, where
+      ``lm_head.weight`` aliases ``transformer.wte.weight`` and must not be encoded twice).
     """
 
-    def __init__(self, wrapped: nn.Module, key_to_theta: Any = None) -> None:
+    def __init__(
+        self,
+        wrapped: nn.Module,
+        key_to_theta: Any = None,
+        *,
+        drop_keys: tuple[str, ...] = (),
+        tie_map: dict[str, str] | None = None,
+    ) -> None:
         super().__init__()
         self._wrapped = wrapped
         self._key_to_theta = key_to_theta or (lambda k: k)
+        self._drop_keys = frozenset(drop_keys)
+        self._tie_map = dict(tie_map) if tie_map else {}
         raw_sd = wrapped.state_dict()
         theta_to_orig: dict[str, str] = {}
         mapped_items: list[tuple[str, torch.Tensor]] = []
         for orig_k, tensor in raw_sd.items():
+            if orig_k in self._drop_keys:
+                continue
             theta_k = self._key_to_theta(orig_k)
             theta_to_orig[theta_k] = orig_k
             mapped_items.append((theta_k, tensor))
@@ -273,7 +286,11 @@ class ThetaStateDictAdapter(nn.Module):
         )
 
     def to_wrapped_state_dict(self, theta_sd: dict[str, torch.Tensor]) -> dict[str, torch.Tensor]:
-        return {self._theta_to_orig[k]: v for k, v in theta_sd.items() if k in self._theta_to_orig}
+        out = {self._theta_to_orig[k]: v for k, v in theta_sd.items() if k in self._theta_to_orig}
+        for dst_key, src_key in self._tie_map.items():
+            if src_key in out:
+                out[dst_key] = out[src_key]
+        return out
 
 
 @dataclass(frozen=True)
@@ -459,20 +476,10 @@ def load_eval_network(name: str) -> tuple[nn.Module, ThetaStateDictAdapter | Non
         return model.eval(), None
 
     if name == "vit_s_imagenet":
-        try:
-            model = ViTForImageClassification.from_pretrained(
-                "WinKawaks/vit-small-patch16-224",
-                local_files_only=True,
-                use_kernels=False,
-            )
-        except Exception:
-            model = ViTForImageClassification.from_pretrained(
-                "WinKawaks/vit-small-patch16-224",
-                use_kernels=False,
-            )
-        model = model.eval()
-        adapter = ThetaStateDictAdapter(model, key_to_theta=to_theta_vit_key)
-        return model, adapter
+        # Exact Weight Space Labs notebooks/refine.ipynb checkpoint (152/152 direct LAPE hits,
+        # 79.4% original top-1 -> ~30.6% after 10-step theta-3B refinement).
+        model = timm.create_model("vit_small_patch16_224.augreg_in1k", pretrained=True).eval()
+        return model, None
 
     if name == "gpt2_lm1b":
         model = _make_eval_gpt2()
@@ -484,7 +491,15 @@ def load_eval_network(name: str) -> tuple[nn.Module, ThetaStateDictAdapter | Non
         sd = {k: v.float() for k, v in load_file(str(ckpt)).items()}
         model.load_state_dict(sd, strict=False)
         model.tie_weights()
-        return model.eval(), None
+        model = model.eval()
+        # Deduplicate tied lm_head.weight so Theta encodes the exact 76 unique tensors (7.75M params)
+        # stored in eval-zoo-gpt2-lm1b rather than encoding the embedding table twice (14.19M params).
+        adapter = ThetaStateDictAdapter(
+            model,
+            drop_keys=("lm_head.weight",),
+            tie_map={"lm_head.weight": "transformer.wte.weight"},
+        )
+        return model, adapter
 
     raise ValueError(f"Unknown eval network {name!r}; expected one of {EVAL_NETWORK_NAMES}")
 
@@ -539,14 +554,9 @@ def _get_vision_transforms(dataset_name: str) -> Any:
             ]
         )
     if dataset_name == "imagenet1k_vit":
-        # Matches WinKawaks/vit-small-patch16-224 preprocessor_config.json (79.4% official top-1).
-        return transforms.Compose(
-            [
-                transforms.Resize((224, 224)),
-                transforms.ToTensor(),
-                transforms.Normalize((0.5, 0.5, 0.5), (0.5, 0.5, 0.5)),
-            ]
-        )
+        # Exact timm transform for vit_small_patch16_224.augreg_in1k (matches notebooks/refine.ipynb).
+        vit_meta = timm.create_model("vit_small_patch16_224.augreg_in1k", pretrained=False)
+        return timm.data.create_transform(**timm.data.resolve_data_config(vit_meta.pretrained_cfg))
     raise ValueError(f"Unknown vision dataset {dataset_name!r}")
 
 
@@ -559,7 +569,7 @@ def _vision_transform_key(dataset_name: str) -> tuple[Any, ...]:
     if dataset_name == "imagenet1k":
         return ("imagenet1k", "resize256_crop224", (0.485, 0.456, 0.406), (0.229, 0.224, 0.225))
     if dataset_name == "imagenet1k_vit":
-        return ("imagenet1k_vit", "resize224x224", (0.5, 0.5, 0.5), (0.5, 0.5, 0.5))
+        return ("imagenet1k_vit", "timm_augreg_in1k_224")
     raise ValueError(f"Unknown vision dataset {dataset_name!r}")
 
 
@@ -600,7 +610,7 @@ def _build_vision_loaders(
 
     is_cuda = device is not None and torch.device(device).type == "cuda"
     if num_workers is None:
-        base_workers = min(12, os.cpu_count() or 4) if is_cuda else 0
+        base_workers = min(8, os.cpu_count() or 4) if is_cuda else 0
     else:
         base_workers = int(num_workers)
 
@@ -614,11 +624,11 @@ def _build_vision_loaders(
             "batch_size": bs,
             "shuffle": False,
             "num_workers": eff_workers,
-            "pin_memory": is_cuda,
+            "pin_memory": False,
         }
         if eff_workers > 0:
             kwargs["persistent_workers"] = True
-            kwargs["prefetch_factor"] = 4
+            kwargs["prefetch_factor"] = 2
         return DataLoader(ds, **kwargs)
 
     def _get_hf(repo: str, split: str) -> Any:
@@ -1734,6 +1744,8 @@ def evaluate_reconstruction_suite(
                     else recon_theta_sd
                 )
                 recon_model.load_state_dict(load_sd, strict=True)
+                if hasattr(recon_model, "tie_weights"):
+                    recon_model.tie_weights()
                 t_e = time.perf_counter()
                 if spec.task_type == "classification":
                     if spec.has_batchnorm and bn_loader is not None:
@@ -1933,7 +1945,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--bn-samples", type=int, default=512)
     p.add_argument("--eval-batch-size", type=int, default=256)
     p.add_argument("--max-imagenet-samples", type=int, default=None)
-    p.add_argument("--max-lm1b-blocks", type=int, default=256)
+    p.add_argument("--max-lm1b-blocks", type=int, default=256, help="Max 1024-token LM1B blocks (0 = full test split).")
     p.add_argument("--offload-encoder", action="store_true")
     p.add_argument("--use-amp", action="store_true")
     p.add_argument("--amp-dtype", default="bfloat16", choices=("bfloat16", "float16"))
@@ -1984,7 +1996,7 @@ def main() -> None:
         bn_recalib_samples=args.bn_samples,
         eval_batch_size=args.eval_batch_size,
         max_imagenet_samples=args.max_imagenet_samples,
-        max_lm1b_blocks=args.max_lm1b_blocks,
+        max_lm1b_blocks=None if args.max_lm1b_blocks == 0 else args.max_lm1b_blocks,
         offload_encoder=args.offload_encoder,
         use_theta_kernels=args.use_theta_kernels,
         kernel_mode=args.kernel_mode,
