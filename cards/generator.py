@@ -131,7 +131,7 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "hardware": {
             "Turing (RTX 2080 Ti / T4, SM75)": "Native INT8 IMMA + auto FP16 (`theta-kernels` v5: up to 1.85× decode / 1.69× refine vs FP16; fits `theta-3B` on 11 GB)",
             "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native INT8 Tensor Cores (`theta-kernels` v5: up to 1.97× decode / 1.81× refine vs BF16)",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` v5: Group-128 INT8 MLP + quantized FA2 bwd; `60.28%` 7-net Vision avg `-0.11 pp` vs BF16, 5.68× latent opt, `bs=8` CUDA graphs at `500.9 ms/win`)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native INT8 Tensor Cores (`theta-kernels` v5: Group-128 INT8 MLP + quantized FA2 bwd; `64.96%` aligned 7-net Vision avg `-0.07 pp` vs BF16, 5.68× latent opt, `bs=8` CUDA graphs at `500.9 ms/win`)",
             "Hopper (H100 / H200, SM90)": "Native INT8 Tensor Cores (`theta-kernels` v5)",
             "Blackwell (RTX 5090 / B200, SM100/120)": "Native INT8 Tensor Cores (`theta-kernels` v5)",
         },
@@ -171,7 +171,7 @@ VARIANT_METADATA: dict[str, dict[str, Any]] = {
         "hardware": {
             "Turing (RTX 2080 Ti / T4, SM75)": "Native NVFP4 emulation (`theta-kernels` v5: up to 1.75× decode / 1.43× refine vs FP16 in 3.86 GiB; `1.34 GiB` latent opt)",
             "Ampere (RTX 3090 / 3090 Ti / A100, SM80/86)": "Native NVFP4 emulation (`theta-kernels` v5: up to 1.86× decode / 1.72× refine vs BF16 in 4.81 GiB) + drop-in BF16 unpack",
-            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native NVFP4 emulation (`theta-kernels` v5: 1-pass `NVFP4→FP8` unpack cuts error 3×, `60.00%` 7-net Vision avg `+0.27 pp` / GPT-2 NLL `6.48`, fastest 7-net wall time `537.0 s`, `bs=8` CUDA graphs in `14.80 GiB` at `502.1 ms/win`)",
+            "Ada Lovelace (RTX 4090 / L40S, SM89)": "Native NVFP4 emulation (`theta-kernels` v5: 1-pass `NVFP4→FP8` unpack cuts error 3×, `63.75%` aligned 7-net Vision avg / GPT-2 NLL `6.46`, `bs=8` CUDA graphs in `14.80 GiB` at `502.1 ms/win`)",
             "Hopper (H100 / H200, SM90)": "Native NVFP4 emulation (`theta-kernels` v5) + drop-in BF16 unpack",
             "Blackwell (RTX 5090 / B200, SM100/120)": "Native Blackwell FP4 Tensor Cores + `theta-kernels` v5 / drop-in unpack",
         },
@@ -352,38 +352,100 @@ def _render_reconstruction_table(
 def _render_latent_opt_table(
     backbone: str,
     latent_opt_results: dict[str, Any] | None,
+    *,
+    adam_ref_results: dict[str, Any] | None = None,
 ) -> str:
     """Render the CIFAR-10 SmallCNN latent optimization table (Blog §5.4)."""
     if latent_opt_results is None:
         return (
             "_Latent optimization benchmark pending. Run "
-            "`python -m hf_release.eval.latent_opt` to populate this table._\n"
+            "`python -m eval.latent_opt` to populate this table._\n"
         )
     s = latent_opt_results.get("summary", {})
     meta = latent_opt_results.get("metadata", {})
     blog = OFFICIAL_LATENT_OPT_BLOG.get(backbone, {})
 
-    adam_steps = s.get("adam_median_steps")
+    ref_s = (adam_ref_results or {}).get("summary", {})
+    adam_steps = s.get("adam_median_steps") or ref_s.get("adam_median_steps")
+    adam_ms = s.get("adam_mean_ms_per_step") or ref_s.get("adam_mean_ms_per_step")
     lat_steps = s.get("latent_median_steps")
     speedup = s.get("median_speedup_over_adam")
+    if speedup is None and adam_steps and lat_steps and lat_steps > 0:
+        speedup = float(adam_steps) / float(lat_steps)
     ms_step = s.get("latent_mean_ms_per_step")
     vram = s.get("latent_peak_vram_gib")
-    seeds_str = ", ".join(str(x) for x in meta.get("seeds", []))
+    reached = s.get("latent_reached_count")
+    num_seeds = s.get("num_seeds") or len(meta.get("seeds", []))
+    raw_seeds = meta.get("seeds", [])
+    if raw_seeds == list(range(2000, 2010)):
+        seeds_str = "2000–2009 (all 10 official Blog §5.4 seeds)"
+    else:
+        seeds_str = ", ".join(str(x) for x in raw_seeds)
+    gpu_name = meta.get("gpu_name")
+    gpu_note = f" on **{gpu_name}**" if gpu_name else ""
+    reached_str = f"{reached}/{num_seeds}" if reached is not None and num_seeds else "—"
 
     lines = [
-        f"Evaluated on CIFAR-10 `SmallCNN` (target **{meta.get('target_acc', 66.0):.1f}%** test accuracy, "
-        f"seeds `{seeds_str}`, `shell_steps={meta.get('shell_steps', 1500)}` per `train.ipynb`, latent LR `{meta.get('latent_lr', '—')}`).",
+        f"Evaluated on CIFAR-10 `SmallCNN`{gpu_note} (target **{meta.get('target_acc', 66.0):.1f}%** test accuracy, "
+        f"seeds `{seeds_str}`, `shell_steps={meta.get('shell_steps', 1500)}` per `train.ipynb`, "
+        f"latent LR `{meta.get('latent_lr', '—')}`, reached **{reached_str}**).",
         "",
-        "| Optimizer | Median Steps to 66% ↓ | Speedup over Adam ↑ | Step Latency (ms/step) ↓ | Peak VRAM (GiB) ↓ |",
-        "|---|---:|---:|---:|---:|",
-        f"| Adam on weights (`lr={meta.get('adam_lr', 0.003)}`) | {_fmt_num(adam_steps, '.0f')} | 1.00× | {_fmt_num(s.get('adam_mean_ms_per_step'), '.2f')} | — |",
-        f"| **Quantized {backbone} latent opt** | **{_fmt_num(lat_steps, '.0f')}** | **{_fmt_num(speedup, '.2f', '×')}** | **{_fmt_num(ms_step, '.2f')}** | **{_fmt_num(vram, '.2f')}** |",
+        "| Optimizer | Seeds Reached | Median Steps to 66% ↓ | Speedup over Adam ↑ | Step Latency (ms/step) ↓ | Peak VRAM (GiB) ↓ |",
+        "|---|---:|---:|---:|---:|---:|",
+        f"| Adam on weights (`lr={meta.get('adam_lr', 0.003)}`) | — | {_fmt_num(adam_steps, '.0f')} | 1.00× | {_fmt_num(adam_ms, '.2f')} | — |",
+        f"| **Quantized {backbone} latent opt** | **{reached_str}** | **{_fmt_num(lat_steps, '.0f')}** | **{_fmt_num(speedup, '.2f', '×')}** | **{_fmt_num(ms_step, '.2f')}** | **{_fmt_num(vram, '.2f')}** |",
     ]
     if blog:
+        if "steps_shell" in blog and meta.get("shell_steps", 1500) > 0:
+            lines.append(
+                f"| Official FP32 {backbone} (Blog §5.4, shell) | 10/10 | {blog['steps_shell']} | "
+                f"{_fmt_num(blog.get('speedup_shell'), '.2f', '×')} | — | — |"
+            )
         lines.append(
-            f"| Official FP32 {backbone} (Blog §5.4, plain) | {blog.get('steps_plain', '—')} | "
+            f"| Official FP32 {backbone} (Blog §5.4, plain) | 10/10 | {blog.get('steps_plain', '—')} | "
             f"{_fmt_num(blog.get('speedup_plain'), '.2f', '×')} | — | — |"
         )
+    return "\n".join(lines) + "\n"
+
+
+def _render_smoothness_table(
+    backbone: str,
+    smoothness_results: dict[str, Any] | None,
+    *,
+    fp32_smoothness_results: dict[str, Any] | None = None,
+) -> str:
+    """Render the Blog §5.5 KL latent-space smoothness (noise perturbation) table."""
+    if smoothness_results is None:
+        return ""
+    s = smoothness_results.get("summary", {})
+    fp32_s = (fp32_smoothness_results or {}).get("summary", {})
+    variant_lbl = (smoothness_results.get("metadata") or {}).get("variant") or "quantized"
+
+    def _row(label: str, d: dict[str, Any], bold: bool = False) -> str:
+        sig = _fmt_num(d.get("latent_rms_sigma"), ".4f")
+        a0 = _fmt_num(d.get("top1_at_0.00"), ".2f", "%")
+        a1 = _fmt_num(d.get("top1_at_0.10"), ".2f", "%")
+        a2 = _fmt_num(d.get("top1_at_0.20"), ".2f", "%")
+        a3 = _fmt_num(d.get("top1_at_0.30"), ".2f", "%")
+        a4 = _fmt_num(d.get("top1_at_0.40"), ".2f", "%")
+        auc = _fmt_num(d.get("normalized_auc"), ".2f", "%")
+        if bold:
+            return f"| **{label}** | **{sig}** | **{a0}** | **{a1}** | **{a2}** | **{a3}** | **{a4}** | **{auc}** |"
+        return f"| {label} | {sig} | {a0} | {a1} | {a2} | {a3} | {a4} | {auc} |"
+
+    lines = [
+        f"Evaluated on ImageNet-1k `ResNet-18` window 0 (first 41 tensors, `conv1.weight`–`layer2.1.conv1.weight`) "
+        f"across **21 Gaussian noise levels** `a ∈ [0.00, 0.40]` (`z_a = (1 - a)·z0 + a·σ·ε`, full 50k validation set, "
+        f"512-image BN recalibration):",
+        "",
+        "| Model | Latent RMS `σ` | `a = 0.00` | `a = 0.10` | `a = 0.20` | `a = 0.30` | `a = 0.40` | Normalized AUC ↑ |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| *Official Blog §5.5 (`theta-3B` w/ KL)* | *0.95* | *66.2%* | *62.8%* | *46.8%* | *9.3%* | *~0.1%* | — |",
+        "| *Official Blog §5.5 (`theta-3B` no KL)* | *1.68* | *64.2%* | *57.5%* | *29.2%* | *2.2%* | *~0.1%* | — |",
+    ]
+    if fp32_s:
+        lines.append(_row(f"Measured FP32 `{backbone}`", fp32_s, bold=False))
+    lines.append(_row(f"`{backbone}` (`{variant_lbl}`)", s, bold=True))
     return "\n".join(lines) + "\n"
 
 
@@ -572,6 +634,9 @@ def generate_model_card(
     eager_eval_results: dict[str, Any] | None = None,
     is_kernels_eval: bool = False,
     latent_opt_results: dict[str, Any] | None = None,
+    adam_ref_results: dict[str, Any] | None = None,
+    smoothness_results: dict[str, Any] | None = None,
+    fp32_smoothness_results: dict[str, Any] | None = None,
     bench_results: dict[str, Any] | None = None,
     extra_bench_results: list[dict[str, Any]] | None = None,
 ) -> str:
@@ -699,13 +764,23 @@ def generate_model_card(
     benchmark_sections: list[str] = []
     sec_idx = 1
     if eval_results is not None:
+        gpt2_params = ((eval_results.get("networks") or {}).get("gpt2_lm1b") or {}).get("num_float_params")
+        is_aligned_recon = (gpt2_params == 7_753_856)
+        recon_protocol = (
+            "following Weight Space Labs' `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
+            "on 512 training images for ResNets, `timm` `vit_small_patch16_224.augreg_in1k`, deduplicated 7.75M `gpt2_lm1b` "
+            "on 256 LM1B blocks verified within `0.0001` NLL of the full test split)"
+            if is_aligned_recon
+            else "following Weight Space Labs' `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
+            "on 512 training images for ResNets, 256 LM1B blocks; note: this backbone's recon table used "
+            "`WinKawaks/vit-small-patch16-224` with an apples-to-apples FP32 baseline in the same harness)"
+        )
         benchmark_sections.append(
             f"### {sec_idx}. 7-Network Reconstruction, 10-Step Latent Refinement & Embedding Preservation (Blog §5.2–§5.3)\n\n"
             f'Evaluated directly through unmodified `WeightSpacePipeline.from_pretrained("{repo_id}")` '
             + ("accelerated with `theta_kernels.accelerate_theta` " if is_kernels_eval else "")
-            + "following Weight Space Labs' `refine.ipynb` (10 Adam steps, `lr=0.05`, unlabeled BatchNorm recalibration "
-            "on 512 training images for ResNets, `timm` `vit_small_patch16_224.augreg_in1k`, deduplicated 7.75M `gpt2_lm1b` "
-            "on 256 LM1B blocks) and `embed.ipynb` (128-d mean-pooled valid-token latent embedding cosine similarity vs FP32, "
+            + recon_protocol
+            + " and `embed.ipynb` (128-d mean-pooled valid-token latent embedding cosine similarity vs FP32, "
             "compared apples-to-apples against our measured FP32 baseline in the same harness).\n\n"
             + _render_reconstruction_table(
                 backbone,
@@ -719,7 +794,17 @@ def generate_model_card(
     if latent_opt_results is not None:
         benchmark_sections.append(
             f"### {sec_idx}. Latent Optimization Speedup (`SmallCNN` CIFAR-10, Blog §5.4)\n\n"
-            + _render_latent_opt_table(backbone, latent_opt_results)
+            + _render_latent_opt_table(backbone, latent_opt_results, adam_ref_results=adam_ref_results)
+        )
+        sec_idx += 1
+    if smoothness_results is not None:
+        benchmark_sections.append(
+            f"### {sec_idx}. KL Latent-Space Smoothness Under Noise (Blog §5.5)\n\n"
+            + _render_smoothness_table(
+                backbone,
+                smoothness_results,
+                fp32_smoothness_results=fp32_smoothness_results,
+            )
         )
         sec_idx += 1
     if fidelity_table:
@@ -734,6 +819,16 @@ def generate_model_card(
             + bench_table
         )
         sec_idx += 1
+
+    if benchmark_sections:
+        benchmark_sections.append(
+            "> **Evaluation scope vs. the original Theta blog:** Covers Blog §5.2–§5.3 (7-network 10-step refinement), "
+            "§5.4 (`SmallCNN` CIFAR-10 across all 10 official seeds `2000–2009` with `shell_steps=1500` per `train.ipynb`), "
+            "and §5.5 (21-level ResNet-18 window-0 smoothness on `theta-3B`). Blog §5.1 50k-model 1-NN retrieval is proxied "
+            "via 128-d pooled embedding cosine vs. FP32 on the 7 eval networks; 50/200-step refinement curves, Tiny ViT, and "
+            "Higgs MLP tasks are omitted. Full JSONs and methodology audit live in "
+            f"[`theta-quant`]({GITHUB_REPO_URL}).\n"
+        )
 
     benchmarks_md = (
         "\n".join(benchmark_sections)
@@ -918,7 +1013,7 @@ reconstructed.load_state_dict(pipeline.decode(refined, batch_size=8).state_dict)
 
 ### Optional: Fused Kernel Acceleration (`theta-kernels` v5)
 
-For **pure-Triton quantized FlashAttention-2 backward**, **Group-128 INT8 MLP fusion** (`60.28%` 7-net Vision avg, `-0.11 pp` vs BF16), **532 TOPS SM 8.9 FP8 `cuBLASLt`**, **1-pass `NVFP4→FP8` unpack** (`+0.27 pp` Vision recovery, `537.0 s` 7-net wall time), **sub-5 ms (`4.94 ms/step`, 6.35× BF16 / 7.09× FP32) latent optimization**, and **non-checkpointed `bs=8` (16k tokens/step) CUDA graphs** on 24 GB Ada — plus **1.86–1.97×** on Ampere (RTX 3090 Ti / 3080 Ti) and **1.75–1.85× vs FP16** on 11 GB Turing (RTX 2080 Ti) — wrap the pipeline with [`theta-kernels`]({GITHUB_REPO_URL}) (`quantized_attn_bwd="auto"` is enabled automatically):
+For **pure-Triton quantized FlashAttention-2 backward**, **Group-128 INT8 MLP fusion** (`64.96%` aligned 7-net Vision avg, `-0.07 pp` vs BF16), **532 TOPS SM 8.9 FP8 `cuBLASLt`**, **1-pass `NVFP4→FP8` unpack** (`63.75%` aligned Vision avg, GPT-2 NLL `6.46`), **sub-5 ms (`4.94 ms/step`, 6.35× BF16 / 7.09× FP32) latent optimization**, and **non-checkpointed `bs=8` (16k tokens/step) CUDA graphs** on 24 GB Ada — plus **1.86–1.97×** on Ampere (RTX 3090 Ti / 3080 Ti) and **1.75–1.85× vs FP16** on 11 GB Turing (RTX 2080 Ti) — wrap the pipeline with [`theta-kernels`]({GITHUB_REPO_URL}) (`quantized_attn_bwd="auto"` is enabled automatically):
 
 ```bash
 pip install "theta-kernels @ git+{GITHUB_REPO_URL}.git"
@@ -955,6 +1050,9 @@ def write_model_card(
     eager_eval_results: dict[str, Any] | None = None,
     is_kernels_eval: bool = False,
     latent_opt_results: dict[str, Any] | None = None,
+    adam_ref_results: dict[str, Any] | None = None,
+    smoothness_results: dict[str, Any] | None = None,
+    fp32_smoothness_results: dict[str, Any] | None = None,
     bench_results: dict[str, Any] | None = None,
     extra_bench_results: list[dict[str, Any]] | None = None,
 ) -> Path:
@@ -969,6 +1067,9 @@ def write_model_card(
         eager_eval_results=eager_eval_results,
         is_kernels_eval=is_kernels_eval,
         latent_opt_results=latent_opt_results,
+        adam_ref_results=adam_ref_results,
+        smoothness_results=smoothness_results,
+        fp32_smoothness_results=fp32_smoothness_results,
         bench_results=bench_results,
         extra_bench_results=extra_bench_results,
     )

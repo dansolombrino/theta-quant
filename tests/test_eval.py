@@ -343,6 +343,18 @@ def test_model_card_full_markdown_rendering(scratch_dir: Path) -> None:
         manifest=_mock_manifest(),
         eval_results=_mock_eval_json(),
         latent_opt_results=_mock_latent_opt_json(),
+        smoothness_results={
+            "metadata": {"variant": "fp8"},
+            "summary": {
+                "latent_rms_sigma": 0.9487,
+                "top1_at_0.00": 65.59,
+                "top1_at_0.10": 62.60,
+                "top1_at_0.20": 46.63,
+                "top1_at_0.30": 9.31,
+                "top1_at_0.40": 0.53,
+                "normalized_auc": 38.04,
+            },
+        },
         bench_results=_mock_bench_json(),
     )
     match = re.match(r"^---\n(.*?)\n---\n", card_text, re.DOTALL)
@@ -362,6 +374,8 @@ def test_model_card_full_markdown_rendering(scratch_dir: Path) -> None:
         "Vision Average (6 nets)",
         "0.99920",
         "2.55×",
+        "KL Latent-Space Smoothness Under Noise (Blog §5.5)",
+        "38.04%",
         "NVIDIA GeForce RTX 4090",
         "`theta_kernels`",
         "WeightSpacePipeline.from_pretrained",
